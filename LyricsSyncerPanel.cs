@@ -1031,6 +1031,14 @@ namespace MusicBeePlugin
                 {
                     _grid.InvalidateRow(active);
                 }
+                else if (active < 0 && state == Plugin.PlayState.Playing)
+                {
+                    int firstTimed = _doc.FindFirstTimedLineIndex();
+                    if (firstTimed >= 0 && firstTimed < _grid.Rows.Count)
+                    {
+                        _grid.InvalidateRow(firstTimed);
+                    }
+                }
             }
             catch
             {
@@ -1119,6 +1127,30 @@ namespace MusicBeePlugin
                 using (var barBrush = new SolidBrush(_progressBarColor))
                 {
                     e.Graphics.FillRectangle(barBrush, barRect);
+                }
+            }
+
+            // Intro progress bar along the top edge of the first timed line before it starts
+            if (IsEditingNowPlayingTrack() && e.RowIndex == _doc.FindFirstTimedLineIndex())
+            {
+                double? introProgress = _doc.GetIntroProgress(_currentPosMs);
+                if (introProgress.HasValue)
+                {
+                    var trackRect = new Rectangle(e.CellBounds.Left, e.CellBounds.Top, e.CellBounds.Width, 3);
+                    using (var trackBrush = new SolidBrush(BlendColor(baseBg, _fgColor, 0.12)))
+                    {
+                        e.Graphics.FillRectangle(trackBrush, trackRect);
+                    }
+
+                    int introFillWidth = (int)Math.Round(e.CellBounds.Width * Math.Min(1.0, Math.Max(0.0, introProgress.Value)));
+                    if (introFillWidth > 0)
+                    {
+                        var introBarRect = new Rectangle(e.CellBounds.Left, e.CellBounds.Top, introFillWidth, 3);
+                        using (var introBrush = new SolidBrush(_progressBarColor))
+                        {
+                            e.Graphics.FillRectangle(introBrush, introBarRect);
+                        }
+                    }
                 }
             }
 

@@ -359,6 +359,31 @@ namespace MusicBeePlugin
             return active;
         }
 
+        public int FindFirstTimedLineIndex()
+        {
+            for (int i = 0; i < Lines.Count; i++)
+            {
+                if (Lines[i].TimestampMs.HasValue)
+                    return i;
+            }
+            return -1;
+        }
+
+        /// <summary>
+        /// Returns normalized [0.0, 1.0) playback progress during the intro before the first timed line,
+        /// or null if there are no timed lines or playback has already reached the first timed line.
+        /// </summary>
+        public double? GetIntroProgress(int currentMs)
+        {
+            int firstIdx = FindFirstTimedLineIndex();
+            if (firstIdx < 0) return null;
+
+            int firstTs = Lines[firstIdx].TimestampMs.Value;
+            if (firstTs <= 0 || currentMs >= firstTs) return null;
+            if (currentMs <= 0) return 0.0;
+            return (double)currentMs / firstTs;
+        }
+
         /// <summary>
         /// Finds the timestamp of the next timed line after lineIndex, useful for line progress and looping.
         /// </summary>

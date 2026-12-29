@@ -169,6 +169,9 @@ namespace LrcSyncTests
             AssertEqual((int?)10000, doc.GetLineDurationMs(0, 60000), "Line 0 duration ms");
             AssertEqual((int?)null, doc.GetLineDurationMs(1, 60000), "Untimed line duration");
             AssertEqual((int?)30000, doc.GetLineDurationMs(3, 60000), "Last line duration ms");
+            AssertEqual(0, doc.FindFirstTimedLineIndex(), "First timed index");
+            AssertEqual(0.5, doc.GetIntroProgress(5000), "Midway through intro");
+            AssertEqual((double?)null, doc.GetIntroProgress(10000), "At first line intro ends");
         }
 
         private static void TestSelectionLoopRange()
