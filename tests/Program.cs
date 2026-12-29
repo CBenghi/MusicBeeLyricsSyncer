@@ -1,0 +1,199 @@
+using System;
+using MusicBeePlugin;
+
+namespace LrcSyncTests
+{
+    internal static class Program
+    {
+        private static int _passed;
+        private static int _failed;
+
+        private static void Main()
+        {
+            Test("Parse and serialize standard LRC with headers", TestParseAndSerialize);
+            Test("Parse plain unsynced lyrics", TestParsePlainLyrics);
+            Test("Parse multi-timestamp line expands in order", TestMultiTimestampExpansion);
+            Test("TryParseTimestamp accepts bracketed and bare formats", TestTryParseTimestamp);
+            Test("StampLine applies reaction offset and clamps at zero", TestStampLine);
+            Test("ShiftTimestamps shifts range and clamps at zero", TestShiftTimestamps);
+            Test("DistributeIntermediate evenly", TestDistributeEven);
+            Test("DistributeIntermediate proportionally by length", TestDistributeProportional);
+            Test("DistributeAllGaps fills multiple gaps", TestDistributeAllGaps);
+            Test("ScaleRange linearly rescales timestamps", TestScaleRange);
+            Test("FindActiveLineIndex and FindNextTimedMs", TestActiveLineAndNext);
+            Test("GetLineProgress computes elapsed fraction", TestLineProgress);
+            Test("GetSelectionLoopRange spans full selected block", TestSelectionLoopRange);
+            Test("Undo and Redo history", TestUndoRedo);
+
+            Console.WriteLine($"\nResults: {_passed} passed, {_failed} failed.");
+            Environment.Exit(_failed == 0 ? 0 : 1);
+        }
+
+        private static void Test(string name, Action body)
+        {
+            try
+            {
+                body();
+                _passed++;
+                Console.WriteLine($"[PASS] {name}");
+            }
+            catch (Exception ex)
+            {
+                _failed++;
+                Console.WriteLine($"[FAIL] {name}: {ex.Message}");
+            }
+        }
+
+        private static void AssertEqual<T>(T expected, T actual, string label = "")
+        {
+            if (!Equals(expected, actual))
+                throw new Exception($"{label} Expected '{expected}', got '{actual}'");
+        }
+
+        private static void TestParseAndSerialize()
+        {
+            string input = "[ar:Test Artist]\n[ti:Test Song]\n[00:10.50]Line one\n[00:15.00]Line two";
+            var doc = LrcDocument.Parse(input);
+            AssertEqual(2, doc.Headers.Count, "Headers");
+            AssertEqual(2, doc.Lines.Count, "Lines");
+            AssertEqual(10500, doc.Lines[0].TimestampMs, "Line 0 ms");
+            AssertEqual("Line one", doc.Lines[0].Text, "Line 0 text");
+            AssertEqual(15000, doc.Lines[1].TimestampMs, "Line 1 ms");
+
+            string output = doc.Serialize().Replace("\r\n", "\n");
+            AssertEqual(input, output, "Round-trip serialize");
+        }
+
+        private static void TestParsePlainLyrics()
+        {
+            var doc = LrcDocument.Parse("First line\nSecond line\nThird line");
+            AssertEqual(3, doc.Lines.Count, "Lines");
+            AssertEqual((int?)null, doc.Lines[0].TimestampMs, "Untimed");
+            AssertEqual("Second line", doc.Lines[1].Text, "Line 1 text");
+        }
+
+        private static void TestMultiTimestampExpansion()
+        {
+            var doc = LrcDocument.Parse("[00:10.00][01:00.00]Chorus\n[00:25.00]Verse");
+            AssertEqual(3, doc.Lines.Count, "Expanded count");
+            AssertEqual(10000, doc.Lines[0].TimestampMs, "First chorus");
+            AssertEqual(25000, doc.Lines[1].TimestampMs, "Verse");
+            AssertEqual(60000, doc.Lines[2].TimestampMs, "Second chorus");
+        }
+
+        private static void TestTryParseTimestamp()
+        {
+            AssertEqual(65250, LrcDocument.TryParseTimestamp("[01:05.25]"), "Bracketed");
+            AssertEqual(65250, LrcDocument.TryParseTimestamp("01:05.25"), "Bare");
+            AssertEqual(65000, LrcDocument.TryParseTimestamp("1:05"), "No fraction");
+            AssertEqual((int?)null, LrcDocument.TryParseTimestamp("invalid"), "Invalid");
+        }
+
+        private static void TestStampLine()
+        {
+            var doc = LrcDocument.Parse("A\nB");
+            doc.StampLine(0, 5000, -150);
+            AssertEqual(4850, doc.Lines[0].TimestampMs, "Offset applied");
+            doc.StampLine(1, 100, -250);
+            AssertEqual(0, doc.Lines[1].TimestampMs, "Clamped to 0");
+        }
+
+        private static void TestShiftTimestamps()
+        {
+            var doc = LrcDocument.Parse("[00:01.00]A\n[00:05.00]B\n[00:10.00]C");
+            int count = doc.ShiftTimestamps(0, 1, -2000);
+            AssertEqual(2, count, "Shifted count");
+            AssertEqual(0, doc.Lines[0].TimestampMs, "Clamped line 0");
+            AssertEqual(3000, doc.Lines[1].TimestampMs, "Shifted line 1");
+            AssertEqual(10000, doc.Lines[2].TimestampMs, "Unchanged line 2");
+        }
+
+        private static void TestDistributeEven()
+        {
+            var doc = LrcDocument.Parse("[00:10.00]Start\nMid1\nMid2\n[00:22.00]End");
+            int count = doc.DistributeIntermediate(0, 3, proportionalByLength: false);
+            AssertEqual(2, count, "Distributed count");
+            AssertEqual(14000, doc.Lines[1].TimestampMs, "Mid1");
+            AssertEqual(18000, doc.Lines[2].TimestampMs, "Mid2");
+        }
+
+        private static void TestDistributeProportional()
+        {
+            // Line 0 has 10 non-ws chars, Line 1 has 30 non-ws chars -> total 40.
+            // Span 0 -> 40000ms: Line 1 should start at 10000ms (10/40 of span).
+            var doc = LrcDocument.Parse("[00:00.00]1234567890\n123456789012345678901234567890\n[00:40.00]End");
+            int count = doc.DistributeIntermediate(0, 2, proportionalByLength: true);
+            AssertEqual(1, count, "Distributed count");
+            AssertEqual(10000, doc.Lines[1].TimestampMs, "Proportional midpoint");
+        }
+
+        private static void TestDistributeAllGaps()
+        {
+            var doc = LrcDocument.Parse("[00:00.00]A\nB\n[00:10.00]C\nD\nE\n[00:40.00]F");
+            int count = doc.DistributeAllGaps(proportionalByLength: false);
+            AssertEqual(3, count, "Total filled");
+            AssertEqual(5000, doc.Lines[1].TimestampMs, "Gap 1");
+            AssertEqual(20000, doc.Lines[3].TimestampMs, "Gap 2a");
+            AssertEqual(30000, doc.Lines[4].TimestampMs, "Gap 2b");
+        }
+
+        private static void TestScaleRange()
+        {
+            var doc = LrcDocument.Parse("[00:10.00]A\n[00:20.00]B\n[00:30.00]C");
+            int count = doc.ScaleRange(0, 2, 10000, 50000);
+            AssertEqual(3, count, "Scaled count");
+            AssertEqual(10000, doc.Lines[0].TimestampMs, "Start");
+            AssertEqual(30000, doc.Lines[1].TimestampMs, "Mid");
+            AssertEqual(50000, doc.Lines[2].TimestampMs, "End");
+        }
+
+        private static void TestActiveLineAndNext()
+        {
+            var doc = LrcDocument.Parse("[00:10.00]A\nUntimed\n[00:20.00]B\n[00:30.00]C");
+            AssertEqual(-1, doc.FindActiveLineIndex(5000), "Before first");
+            AssertEqual(0, doc.FindActiveLineIndex(15000), "During A");
+            AssertEqual(2, doc.FindActiveLineIndex(25000), "During B");
+            AssertEqual(20000, doc.FindNextTimedMs(0), "Next timed after 0");
+            AssertEqual((int?)null, doc.FindNextTimedMs(3), "Next timed after last");
+        }
+
+        private static void TestLineProgress()
+        {
+            var doc = LrcDocument.Parse("[00:10.00]A\nUntimed\n[00:20.00]B\n[00:30.00]C");
+            AssertEqual((double?)null, doc.GetLineProgress(1, 15000, 60000), "Untimed line");
+            AssertEqual(0.0, doc.GetLineProgress(0, 5000, 60000), "Before line start");
+            AssertEqual(0.5, doc.GetLineProgress(0, 15000, 60000), "Midway through line 0");
+            AssertEqual(1.0, doc.GetLineProgress(0, 25000, 60000), "After line 0");
+            AssertEqual(0.5, doc.GetLineProgress(3, 45000, 60000), "Last line uses track duration");
+        }
+
+        private static void TestSelectionLoopRange()
+        {
+            var doc = LrcDocument.Parse("[00:10.00]A\n[00:15.00]B\n[00:20.00]C\n[00:28.00]D");
+            // Selecting lines 0..1 should loop from 10000 to 20000 (next timed line after 1)
+            var range1 = doc.GetSelectionLoopRange(new[] { 0, 1 }, 60000);
+            AssertEqual(10000, range1.Item1, "Multi-line loop start");
+            AssertEqual(20000, range1.Item2, "Multi-line loop end");
+
+            // Selecting last line should loop to track duration
+            var range2 = doc.GetSelectionLoopRange(new[] { 3 }, 60000);
+            AssertEqual(28000, range2.Item1, "Last line loop start");
+            AssertEqual(60000, range2.Item2, "Last line loop end");
+        }
+
+        private static void TestUndoRedo()
+        {
+            var history = new LrcHistory();
+            var doc = LrcDocument.Parse("Line 1");
+            history.PushSnapshot(doc);
+            doc.StampLine(0, 5000, 0);
+            AssertEqual(5000, doc.Lines[0].TimestampMs, "Stamped");
+
+            doc = history.Undo(doc);
+            AssertEqual((int?)null, doc.Lines[0].TimestampMs, "Undone");
+
+            doc = history.Redo(doc);
+            AssertEqual(5000, doc.Lines[0].TimestampMs, "Redone");
+        }
+    }
+}

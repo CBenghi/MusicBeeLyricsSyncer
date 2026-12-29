@@ -1,0 +1,6 @@
+<Solution>
+  <Folder Name="/tests/">
+    <Project Path="tests/LrcSyncTests.csproj" />
+  </Folder>
+  <Project Path="mb_LyricsSyncer.csproj" />
+</Solution>
