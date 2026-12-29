@@ -23,6 +23,7 @@ namespace LrcSyncTests
             Test("FindActiveLineIndex and FindNextTimedMs", TestActiveLineAndNext);
             Test("GetLineProgress computes elapsed fraction", TestLineProgress);
             Test("GetSelectionLoopRange spans full selected block", TestSelectionLoopRange);
+            Test("GoogleLyricsConverter extracts and decodes Google HTML lyrics", TestGoogleLyricsConverter);
             Test("Undo and Redo history", TestUndoRedo);
 
             Console.WriteLine($"\nResults: {_passed} passed, {_failed} failed.");
@@ -179,6 +180,17 @@ namespace LrcSyncTests
             var range2 = doc.GetSelectionLoopRange(new[] { 3 }, 60000);
             AssertEqual(28000, range2.Item1, "Last line loop start");
             AssertEqual(60000, range2.Item2, "Last line loop end");
+        }
+
+        private static void TestGoogleLyricsConverter()
+        {
+            string html = "Version:0.9\r\nSourceURL:https://www.google.com/search?q=artist+song+lyrics\r\n<html><body><div data-lyricid=\"123\"><span>Line one</span><br><span>Don&#39;t stop &amp; go</span></div><div><span>Verse two</span></div></body></html>";
+            bool ok = GoogleLyricsConverter.TryExtractFromHtml(html, out string lyrics);
+            AssertEqual(true, ok, "Detected Google HTML");
+            AssertEqual("Line one\nDon't stop & go\n\nVerse two", lyrics, "Converted plain text");
+
+            bool notGoogle = GoogleLyricsConverter.TryExtractFromHtml("<html><body>Normal page</body></html>", out _);
+            AssertEqual(false, notGoogle, "Non-Google HTML ignored");
         }
 
         private static void TestUndoRedo()

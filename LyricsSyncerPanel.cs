@@ -1,9 +1,14 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Net;
+using System.Net.Http;
 using System.Reflection;
 using System.Text;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 namespace MusicBeePlugin
@@ -18,6 +23,8 @@ namespace MusicBeePlugin
         private const int ColShiftFwdCoarseIdx = 5;
         private const int ColTextIdx = 6;
 
+        private static readonly HttpClient SharedHttpClient = CreateHttpClient();
+
         private readonly Plugin.MusicBeeApiInterface _mbApi;
         private readonly LrcHistory _history = new LrcHistory();
         private readonly Dictionary<string, LrcDocument> _drafts = new Dictionary<string, LrcDocument>(StringComparer.OrdinalIgnoreCase);
@@ -26,6 +33,7 @@ namespace MusicBeePlugin
         private string _currentFileUrl;
         private string _currentTrackDisplay = "No track playing";
         private bool _isDirty;
+        private bool _isEditMode = true;
         private int _lastHighlightedRow = -1;
         private int _currentPosMs;
         private int _currentDurMs;
@@ -41,6 +49,12 @@ namespace MusicBeePlugin
         private readonly ToolTip _toolTip;
         private readonly Label _trackLabel;
         private readonly Label _clockLabel;
+        private readonly Button _btnModeToggle;
+        private readonly FlowLayoutPanel _fileButtons;
+        private readonly FlowLayoutPanel _timelineBar;
+        private readonly FlowLayoutPanel _syncBar;
+        private readonly TableLayoutPanel _bottomBar;
+        private readonly ContextMenuStrip _fetchMenu;
         private readonly Button _btnPlayPause;
         private readonly CheckBox _chkTapMode;
         private readonly CheckBox _chkAutoFollow;
@@ -49,6 +63,8 @@ namespace MusicBeePlugin
         private readonly DataGridView _grid;
         private readonly Label _statusLabel;
         private readonly Timer _pollTimer;
+        private readonly Font _editGridFont = new Font("Segoe UI", 9.5f);
+        private readonly Font _displayGridFont = new Font("Segoe UI", 10.5f);
 
         // Theme colors
         private Color _bgColor = Color.FromArgb(30, 30, 30);
@@ -92,12 +108,13 @@ namespace MusicBeePlugin
             var headerPanel = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
-                ColumnCount = 2,
+                ColumnCount = 3,
                 RowCount = 2,
                 AutoSize = true,
                 Margin = new Padding(0, 0, 0, 3)
             };
             headerPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            headerPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             headerPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
             _trackLabel = new Label
@@ -117,31 +134,46 @@ namespace MusicBeePlugin
                 Font = new Font("Consolas", 9.5f, FontStyle.Bold),
                 ForeColor = _fgColor,
                 TextAlign = ContentAlignment.MiddleRight,
-                Padding = new Padding(6, 2, 0, 2)
+                Padding = new Padding(6, 4, 4, 2)
             };
 
-            var fileButtons = new FlowLayoutPanel
+            _btnModeToggle = MakeButton("Display", "Switch between Edit mode and clean Display mode", (s, e) => SetEditMode(!_isEditMode));
+            _btnModeToggle.Margin = new Padding(2, 1, 0, 1);
+
+            _fetchMenu = new ContextMenuStrip();
+            _fetchMenu.Items.Add("Get MusicBee Downloaded Lyrics", null, (s, e) => FetchFromMusicBeeDownloaded());
+            _fetchMenu.Items.Add("Fetch from LRCLIB (Synced / Plain)", null, async (s, e) => await FetchFromLrclibAsync());
+            _fetchMenu.Items.Add("Search on Google (Browser)", null, (s, e) => OpenGoogleLyricsSearch());
+
+            _fileButtons = new FlowLayoutPanel
             {
                 Dock = DockStyle.Fill,
                 AutoSize = true,
                 WrapContents = true,
                 Margin = new Padding(0, 2, 0, 0)
             };
-            fileButtons.Controls.Add(MakeIconButton("↻", "Reload lyrics from currently playing track", (s, e) => ReloadFromNowPlayingWithPrompt()));
-            fileButtons.Controls.Add(MakeButton("Paste", "Replace editor with plain/LRC lyrics from clipboard", (s, e) => PasteLyricsFromClipboard()));
-            fileButtons.Controls.Add(MakeButton(".lrc", "Export sidecar .lrc file next to audio file", (s, e) => ExportSidecarLrc()));
-            fileButtons.Controls.Add(MakeIconButton("↩", "Undo last edit (Ctrl+Z)", (s, e) => DoUndo()));
-            fileButtons.Controls.Add(MakeIconButton("↪", "Redo edit (Ctrl+Y)", (s, e) => DoRedo()));
-            fileButtons.Controls.Add(MakeIconButton("+", "Insert blank line below selection", (s, e) => InsertLineBelow()));
-            fileButtons.Controls.Add(MakeIconButton("−", "Delete selected line(s)", (s, e) => DeleteSelectedLines()));
+            _fileButtons.Controls.Add(MakeIconButton("↻", "Reload lyrics from currently playing track", (s, e) => ReloadFromNowPlayingWithPrompt()));
+            var btnFetch = MakeButton("Fetch ▾", "Retrieve lyrics (MusicBee downloaded, LRCLIB, or Google search)", (s, e) =>
+            {
+                var ctrl = (Control)s;
+                _fetchMenu.Show(ctrl, new Point(0, ctrl.Height));
+            });
+            _fileButtons.Controls.Add(btnFetch);
+            _fileButtons.Controls.Add(MakeButton("Paste", "Paste lyrics from clipboard (auto-converts Google HTML lyrics)", (s, e) => PasteLyricsFromClipboard()));
+            _fileButtons.Controls.Add(MakeButton(".lrc", "Export sidecar .lrc file next to audio file", (s, e) => ExportSidecarLrc()));
+            _fileButtons.Controls.Add(MakeIconButton("↩", "Undo last edit (Ctrl+Z)", (s, e) => DoUndo()));
+            _fileButtons.Controls.Add(MakeIconButton("↪", "Redo edit (Ctrl+Y)", (s, e) => DoRedo()));
+            _fileButtons.Controls.Add(MakeIconButton("+", "Insert blank line below selection", (s, e) => InsertLineBelow()));
+            _fileButtons.Controls.Add(MakeIconButton("−", "Delete selected line(s)", (s, e) => DeleteSelectedLines()));
 
             headerPanel.Controls.Add(_trackLabel, 0, 0);
             headerPanel.Controls.Add(_clockLabel, 1, 0);
-            headerPanel.Controls.Add(fileButtons, 0, 1);
-            headerPanel.SetColumnSpan(fileButtons, 2);
+            headerPanel.Controls.Add(_btnModeToggle, 2, 0);
+            headerPanel.Controls.Add(_fileButtons, 0, 1);
+            headerPanel.SetColumnSpan(_fileButtons, 3);
 
             // Row 1: Timeline controls
-            var timelineBar = new FlowLayoutPanel
+            _timelineBar = new FlowLayoutPanel
             {
                 Dock = DockStyle.Fill,
                 AutoSize = true,
@@ -150,15 +182,15 @@ namespace MusicBeePlugin
                 Padding = new Padding(2),
                 Margin = new Padding(0, 0, 0, 3)
             };
-            timelineBar.Controls.Add(MakeIconButton("⏮", "Seek backward 5s", (s, e) => SeekRelative(-5000)));
-            timelineBar.Controls.Add(MakeIconButton("⏪", "Seek backward 1s (Alt+Left)", (s, e) => SeekRelative(-1000)));
-            timelineBar.Controls.Add(MakeIconButton("‹", "Seek backward 250ms (Ctrl+Alt+Left)", (s, e) => SeekRelative(-250)));
+            _timelineBar.Controls.Add(MakeIconButton("⏮", "Seek backward 5s", (s, e) => SeekRelative(-5000)));
+            _timelineBar.Controls.Add(MakeIconButton("⏪", "Seek backward 1s (Alt+Left)", (s, e) => SeekRelative(-1000)));
+            _timelineBar.Controls.Add(MakeIconButton("‹", "Seek backward 250ms (Ctrl+Alt+Left)", (s, e) => SeekRelative(-250)));
             _btnPlayPause = MakeIconButton("▶", "Play / Pause", (s, e) => TogglePlayPause(), isPrimary: true);
-            timelineBar.Controls.Add(_btnPlayPause);
-            timelineBar.Controls.Add(MakeIconButton("›", "Seek forward 250ms (Ctrl+Alt+Right)", (s, e) => SeekRelative(250)));
-            timelineBar.Controls.Add(MakeIconButton("⏩", "Seek forward 1s (Alt+Right)", (s, e) => SeekRelative(1000)));
-            timelineBar.Controls.Add(MakeIconButton("⏭", "Seek forward 5s", (s, e) => SeekRelative(5000)));
-            timelineBar.Controls.Add(MakeButton("⌖ -0.5s", "Jump to selected line with 0.5s lead-in", (s, e) => JumpToSelectedLine(-500)));
+            _timelineBar.Controls.Add(_btnPlayPause);
+            _timelineBar.Controls.Add(MakeIconButton("›", "Seek forward 250ms (Ctrl+Alt+Right)", (s, e) => SeekRelative(250)));
+            _timelineBar.Controls.Add(MakeIconButton("⏩", "Seek forward 1s (Alt+Right)", (s, e) => SeekRelative(1000)));
+            _timelineBar.Controls.Add(MakeIconButton("⏭", "Seek forward 5s", (s, e) => SeekRelative(5000)));
+            _timelineBar.Controls.Add(MakeButton("⌖ -0.5s", "Jump to selected line with 0.5s lead-in", (s, e) => JumpToSelectedLine(-500)));
 
             _chkLoopSelection = new CheckBox
             {
@@ -168,10 +200,10 @@ namespace MusicBeePlugin
                 Margin = new Padding(6, 5, 2, 2)
             };
             _chkLoopSelection.CheckedChanged += (s, e) => UpdateLoopRangeFromSelection(seekToStart: true);
-            timelineBar.Controls.Add(_chkLoopSelection);
+            _timelineBar.Controls.Add(_chkLoopSelection);
 
             // Row 2: Sync & Distribute toolbar
-            var syncBar = new FlowLayoutPanel
+            _syncBar = new FlowLayoutPanel
             {
                 Dock = DockStyle.Fill,
                 AutoSize = true,
@@ -180,8 +212,8 @@ namespace MusicBeePlugin
                 Padding = new Padding(2),
                 Margin = new Padding(0, 0, 0, 3)
             };
-            syncBar.Controls.Add(MakeButton("● Stamp", "Stamp current time & move to next line (Space in Tap Mode, or Ctrl+Enter)", (s, e) => StampSelectedLine(advance: true), isPrimary: true));
-            syncBar.Controls.Add(MakeIconButton("✕", "Clear timestamp on selected line(s) (Delete)", (s, e) => ClearSelectedTimestamps()));
+            _syncBar.Controls.Add(MakeButton("● Stamp", "Stamp current time & move to next line (Space in Tap Mode, or Ctrl+Enter)", (s, e) => StampSelectedLine(advance: true), isPrimary: true));
+            _syncBar.Controls.Add(MakeIconButton("✕", "Clear timestamp on selected line(s) (Delete)", (s, e) => ClearSelectedTimestamps()));
 
             var lblOffset = new Label
             {
@@ -204,8 +236,8 @@ namespace MusicBeePlugin
                 Margin = new Padding(0, 3, 4, 2)
             };
             _toolTip.SetToolTip(_numReactionOffset, "Reaction-time offset in milliseconds applied when stamping");
-            syncBar.Controls.Add(lblOffset);
-            syncBar.Controls.Add(_numReactionOffset);
+            _syncBar.Controls.Add(lblOffset);
+            _syncBar.Controls.Add(_numReactionOffset);
 
             _chkTapMode = new CheckBox
             {
@@ -216,7 +248,7 @@ namespace MusicBeePlugin
                 Margin = new Padding(2, 5, 4, 2)
             };
             _toolTip.SetToolTip(_chkTapMode, "Press Spacebar to stamp the current line and advance");
-            syncBar.Controls.Add(_chkTapMode);
+            _syncBar.Controls.Add(_chkTapMode);
 
             _chkAutoFollow = new CheckBox
             {
@@ -226,11 +258,11 @@ namespace MusicBeePlugin
                 ForeColor = _fgColor,
                 Margin = new Padding(2, 5, 6, 2)
             };
-            syncBar.Controls.Add(_chkAutoFollow);
+            _syncBar.Controls.Add(_chkAutoFollow);
 
-            syncBar.Controls.Add(MakeButton("⇿ Len", "Distribute intermediate timestamps between first & last selected lines proportionally by text length", (s, e) => DistributeSelection(proportional: true)));
-            syncBar.Controls.Add(MakeButton("⇿ Even", "Distribute intermediate timestamps evenly between first & last selected lines", (s, e) => DistributeSelection(proportional: false)));
-            syncBar.Controls.Add(MakeButton("⇿ Gaps", "Interpolate all untimed gaps between timed anchors across the whole song", (s, e) => FillAllGaps()));
+            _syncBar.Controls.Add(MakeButton("⇿ Len", "Distribute intermediate timestamps between first & last selected lines proportionally by text length", (s, e) => DistributeSelection(proportional: true)));
+            _syncBar.Controls.Add(MakeButton("⇿ Even", "Distribute intermediate timestamps evenly between first & last selected lines", (s, e) => DistributeSelection(proportional: false)));
+            _syncBar.Controls.Add(MakeButton("⇿ Gaps", "Interpolate all untimed gaps between timed anchors across the whole song", (s, e) => FillAllGaps()));
 
             // Row 3: Lyrics DataGridView
             _grid = new DataGridView
@@ -308,7 +340,7 @@ namespace MusicBeePlugin
             _grid.KeyDown += Grid_KeyDown;
 
             // Row 4: Bottom bar (Status + Save button)
-            var bottomBar = new TableLayoutPanel
+            _bottomBar = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = 2,
@@ -317,8 +349,8 @@ namespace MusicBeePlugin
                 Margin = new Padding(0, 4, 0, 0),
                 BackColor = _panelColor
             };
-            bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-            bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            _bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            _bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
             _statusLabel = new Label
             {
@@ -335,14 +367,14 @@ namespace MusicBeePlugin
             btnSave.Padding = new Padding(10, 2, 10, 2);
             btnSave.Margin = new Padding(4, 2, 3, 2);
 
-            bottomBar.Controls.Add(_statusLabel, 0, 0);
-            bottomBar.Controls.Add(btnSave, 1, 0);
+            _bottomBar.Controls.Add(_statusLabel, 0, 0);
+            _bottomBar.Controls.Add(btnSave, 1, 0);
 
             root.Controls.Add(headerPanel, 0, 0);
-            root.Controls.Add(timelineBar, 0, 1);
-            root.Controls.Add(syncBar, 0, 2);
+            root.Controls.Add(_timelineBar, 0, 1);
+            root.Controls.Add(_syncBar, 0, 2);
             root.Controls.Add(_grid, 0, 3);
-            root.Controls.Add(bottomBar, 0, 4);
+            root.Controls.Add(_bottomBar, 0, 4);
             Controls.Add(root);
 
             _pollTimer = new Timer { Interval = 50 };
@@ -379,6 +411,53 @@ namespace MusicBeePlugin
             return columnIndex >= ColShiftBackCoarseIdx && columnIndex <= ColShiftFwdCoarseIdx;
         }
 
+        private static HttpClient CreateHttpClient()
+        {
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            var client = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("MusicBeeLyricsSyncer/1.0 (+https://github.com/CBenghi/MusicBeeLyricsSyncer)");
+            return client;
+        }
+
+        private void SetEditMode(bool editMode)
+        {
+            _isEditMode = editMode;
+            _btnModeToggle.Text = _isEditMode ? "Display" : "Edit";
+            _toolTip.SetToolTip(_btnModeToggle, _isEditMode
+                ? "Switch to clean Display mode"
+                : "Switch to Edit / Sync mode");
+
+            _fileButtons.Visible = _isEditMode;
+            _timelineBar.Visible = _isEditMode;
+            _syncBar.Visible = _isEditMode;
+            _bottomBar.Visible = _isEditMode;
+
+            if (!_isEditMode && _grid.CurrentRow != null && _grid.CurrentRow.Index >= 0 && _grid.Rows.Count > 0)
+            {
+                _grid.CurrentCell = _grid.Rows[_grid.CurrentRow.Index].Cells[ColTextIdx];
+            }
+
+            _grid.Columns[ColIndexIdx].Visible = _isEditMode;
+            _grid.Columns[ColTimeIdx].Visible = _isEditMode;
+            _grid.Columns[ColShiftBackCoarseIdx].Visible = _isEditMode;
+            _grid.Columns[ColShiftBackFineIdx].Visible = _isEditMode;
+            _grid.Columns[ColShiftFwdFineIdx].Visible = _isEditMode;
+            _grid.Columns[ColShiftFwdCoarseIdx].Visible = _isEditMode;
+
+            _grid.ColumnHeadersVisible = _isEditMode;
+            _grid.CellBorderStyle = _isEditMode
+                ? DataGridViewCellBorderStyle.Single
+                : DataGridViewCellBorderStyle.None;
+            _grid.ReadOnly = !_isEditMode;
+            _grid.DefaultCellStyle.Font = _isEditMode ? _editGridFont : _displayGridFont;
+            _grid.AutoResizeRows(DataGridViewAutoSizeRowsMode.DisplayedCells);
+
+            if (!_isEditMode && _lastHighlightedRow >= 0 && _lastHighlightedRow < _grid.Rows.Count)
+            {
+                EnsureRowVisibleWithContext(_lastHighlightedRow);
+            }
+        }
+
         protected override void Dispose(bool disposing)
         {
             if (disposing)
@@ -386,12 +465,22 @@ namespace MusicBeePlugin
                 _pollTimer?.Stop();
                 _pollTimer?.Dispose();
                 _toolTip?.Dispose();
+                _fetchMenu?.Dispose();
+                _editGridFont?.Dispose();
+                _displayGridFont?.Dispose();
             }
             base.Dispose(disposing);
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
+            if (!_isEditMode)
+            {
+                if (keyData == (Keys.Alt | Keys.Left)) { SeekRelative(-1000); return true; }
+                if (keyData == (Keys.Alt | Keys.Right)) { SeekRelative(1000); return true; }
+                return base.ProcessCmdKey(ref msg, keyData);
+            }
+
             if (keyData == (Keys.Control | Keys.S))
             {
                 SaveToTrackTag();
@@ -671,6 +760,10 @@ namespace MusicBeePlugin
                 }
 
                 string lyrics = _mbApi.NowPlaying_GetLyrics();
+                if (string.IsNullOrEmpty(lyrics) && _mbApi.NowPlaying_GetDownloadedLyrics != null)
+                {
+                    lyrics = _mbApi.NowPlaying_GetDownloadedLyrics();
+                }
                 if (string.IsNullOrEmpty(lyrics) && _mbApi.Library_GetLyrics != null)
                 {
                     lyrics = _mbApi.Library_GetLyrics(_currentFileUrl, Plugin.LyricsType.NotSpecified);
@@ -722,14 +815,14 @@ namespace MusicBeePlugin
                     }
                     if (firstValid >= 0)
                     {
-                        _grid.CurrentCell = _grid.Rows[firstValid].Cells[ColTimeIdx];
+                        _grid.CurrentCell = _grid.Rows[firstValid].Cells[_isEditMode ? ColTimeIdx : ColTextIdx];
                     }
                 }
                 else if (selectRow >= 0 && selectRow < _grid.Rows.Count)
                 {
                     _grid.ClearSelection();
                     _grid.Rows[selectRow].Selected = true;
-                    _grid.CurrentCell = _grid.Rows[selectRow].Cells[ColTimeIdx];
+                    _grid.CurrentCell = _grid.Rows[selectRow].Cells[_isEditMode ? ColTimeIdx : ColTextIdx];
                 }
 
                 if (firstDisplayed >= 0 && firstDisplayed < _grid.Rows.Count)
@@ -858,7 +951,7 @@ namespace MusicBeePlugin
                     if (active >= 0 && active < _grid.Rows.Count)
                     {
                         _grid.InvalidateRow(active);
-                        if (_chkAutoFollow.Checked && !_grid.IsCurrentCellInEditMode && !_chkTapMode.Checked)
+                        if ((!_isEditMode || (_chkAutoFollow.Checked && !_chkTapMode.Checked)) && !_grid.IsCurrentCellInEditMode)
                         {
                             EnsureRowVisibleWithContext(active);
                         }
@@ -1226,16 +1319,181 @@ namespace MusicBeePlugin
 
         private void PasteLyricsFromClipboard()
         {
-            if (!Clipboard.ContainsText())
+            string text = null;
+            bool convertedFromGoogle = false;
+
+            if (Clipboard.ContainsText(TextDataFormat.Html))
             {
-                SetStatus("Clipboard does not contain text.");
-                return;
+                string html = Clipboard.GetText(TextDataFormat.Html);
+                if (GoogleLyricsConverter.TryExtractFromHtml(html, out string googleLyrics))
+                {
+                    text = googleLyrics;
+                    convertedFromGoogle = true;
+                }
             }
+
+            if (string.IsNullOrEmpty(text))
+            {
+                if (!Clipboard.ContainsText())
+                {
+                    SetStatus("Clipboard does not contain text.");
+                    return;
+                }
+                text = Clipboard.GetText();
+            }
+
             _history.PushSnapshot(_doc);
-            _doc = LrcDocument.Parse(Clipboard.GetText());
+            _doc = LrcDocument.Parse(text);
             MarkDirty();
             RefreshGrid(_doc.Lines.Count > 0 ? 0 : -1);
-            SetStatus($"Loaded {_doc.Lines.Count} line(s) from clipboard.");
+            SetStatus(convertedFromGoogle
+                ? $"Pasted & converted Google lyrics ({_doc.Lines.Count} line(s))."
+                : $"Loaded {_doc.Lines.Count} line(s) from clipboard.");
+        }
+
+        private void FetchFromMusicBeeDownloaded()
+        {
+            try
+            {
+                string downloaded = _mbApi.NowPlaying_GetDownloadedLyrics?.Invoke();
+                if (string.IsNullOrWhiteSpace(downloaded))
+                {
+                    SetStatus("MusicBee has no downloaded lyrics cached for this track yet. Try LRCLIB or Google.");
+                    return;
+                }
+
+                _history.PushSnapshot(_doc);
+                _doc = LrcDocument.Parse(downloaded);
+                MarkDirty();
+                RefreshGrid(_doc.Lines.Count > 0 ? 0 : -1);
+                SetStatus($"Loaded {_doc.Lines.Count} line(s) from MusicBee downloaded lyrics.");
+            }
+            catch (Exception ex)
+            {
+                SetStatus("Failed reading MusicBee downloaded lyrics: " + ex.Message);
+            }
+        }
+
+        private async Task FetchFromLrclibAsync()
+        {
+            string artist = _mbApi.NowPlaying_GetFileTag(Plugin.MetaDataType.Artist) ?? string.Empty;
+            string title = _mbApi.NowPlaying_GetFileTag(Plugin.MetaDataType.TrackTitle) ?? string.Empty;
+            string album = _mbApi.NowPlaying_GetFileTag(Plugin.MetaDataType.Album) ?? string.Empty;
+            int durationSec = Math.Max(0, _mbApi.NowPlaying_GetDuration() / 1000);
+
+            if (string.IsNullOrWhiteSpace(title))
+            {
+                SetStatus("No track title available to search LRCLIB.");
+                return;
+            }
+
+            SetStatus($"Searching LRCLIB for {artist} — {title}...");
+            try
+            {
+                var serializer = new JavaScriptSerializer();
+                string foundLyrics = null;
+                bool isSynced = false;
+
+                string exactUrl = $"https://lrclib.net/api/get?artist_name={Uri.EscapeDataString(artist)}&track_name={Uri.EscapeDataString(title)}";
+                if (!string.IsNullOrWhiteSpace(album))
+                    exactUrl += $"&album_name={Uri.EscapeDataString(album)}";
+                if (durationSec > 0)
+                    exactUrl += $"&duration={durationSec}";
+
+                using (var resp = await SharedHttpClient.GetAsync(exactUrl))
+                {
+                    if (resp.IsSuccessStatusCode)
+                    {
+                        string json = await resp.Content.ReadAsStringAsync();
+                        var dict = serializer.Deserialize<Dictionary<string, object>>(json);
+                        foundLyrics = ExtractLrclibLyrics(dict, out isSynced);
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(foundLyrics))
+                {
+                    string query = string.IsNullOrWhiteSpace(artist) ? title : $"{artist} {title}";
+                    string searchUrl = $"https://lrclib.net/api/search?q={Uri.EscapeDataString(query)}";
+                    using (var resp = await SharedHttpClient.GetAsync(searchUrl))
+                    {
+                        if (resp.IsSuccessStatusCode)
+                        {
+                            string json = await resp.Content.ReadAsStringAsync();
+                            var list = serializer.Deserialize<List<Dictionary<string, object>>>(json);
+                            if (list != null)
+                            {
+                                // Prefer first result with syncedLyrics, otherwise first with plainLyrics.
+                                foreach (var item in list)
+                                {
+                                    var candidate = ExtractLrclibLyrics(item, out bool synced);
+                                    if (!string.IsNullOrWhiteSpace(candidate))
+                                    {
+                                        foundLyrics = candidate;
+                                        isSynced = synced;
+                                        if (synced) break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(foundLyrics))
+                {
+                    SetStatus("No lyrics found on LRCLIB for this track.");
+                    return;
+                }
+
+                _history.PushSnapshot(_doc);
+                _doc = LrcDocument.Parse(foundLyrics);
+                MarkDirty();
+                RefreshGrid(_doc.Lines.Count > 0 ? 0 : -1);
+                SetStatus($"Fetched {(isSynced ? "synced LRC" : "plain")} lyrics from LRCLIB ({_doc.Lines.Count} line(s)).");
+            }
+            catch (Exception ex)
+            {
+                SetStatus("LRCLIB lookup failed: " + ex.Message);
+            }
+        }
+
+        private static string ExtractLrclibLyrics(Dictionary<string, object> dict, out bool isSynced)
+        {
+            isSynced = false;
+            if (dict == null) return null;
+
+            if (dict.TryGetValue("syncedLyrics", out var syncedObj) && syncedObj is string syncedStr && !string.IsNullOrWhiteSpace(syncedStr))
+            {
+                isSynced = true;
+                return syncedStr;
+            }
+            if (dict.TryGetValue("plainLyrics", out var plainObj) && plainObj is string plainStr && !string.IsNullOrWhiteSpace(plainStr))
+            {
+                return plainStr;
+            }
+            return null;
+        }
+
+        private void OpenGoogleLyricsSearch()
+        {
+            string artist = _mbApi.NowPlaying_GetFileTag(Plugin.MetaDataType.Artist) ?? string.Empty;
+            string title = _mbApi.NowPlaying_GetFileTag(Plugin.MetaDataType.TrackTitle) ?? string.Empty;
+            string query = $"{artist} {title} lyrics".Trim();
+            if (string.IsNullOrWhiteSpace(query))
+            {
+                SetStatus("No active track to search.");
+                return;
+            }
+
+            try
+            {
+                string url = "https://www.google.com/search?q=" + Uri.EscapeDataString(query);
+                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+                SetStatus("Opened Google lyrics search — copy the lyrics and click Paste.");
+            }
+            catch (Exception ex)
+            {
+                SetStatus("Could not open browser: " + ex.Message);
+            }
         }
 
         private void SaveToTrackTag()
@@ -1355,7 +1613,7 @@ namespace MusicBeePlugin
 
         private void Grid_KeyDown(object sender, KeyEventArgs e)
         {
-            if (e.KeyCode == Keys.Delete && !_grid.IsCurrentCellInEditMode)
+            if (_isEditMode && e.KeyCode == Keys.Delete && !_grid.IsCurrentCellInEditMode)
             {
                 ClearSelectedTimestamps();
                 e.Handled = true;
