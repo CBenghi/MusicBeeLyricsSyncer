@@ -100,22 +100,23 @@ namespace MusicBeePlugin
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = 1,
-                RowCount = 5,
+                RowCount = 6,
                 Padding = new Padding(4),
                 BackColor = _bgColor
             };
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));     // 0: Track + Clock + Compact file/edit actions
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));     // 1: Timeline controls + Loop selection
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));     // 2: Sync & Distribute toolbar
-            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f)); // 3: Lyrics grid (with inline shift buttons)
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));     // 4: Bottom bar (Status + Save button)
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // 0: Track + Clock + Mode toggle
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // 1: Compact file/edit actions
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // 2: Timeline controls + Loop selection
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // 3: Sync & Distribute toolbar
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f)); // 4: Lyrics grid (with inline shift buttons)
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // 5: Bottom bar (Status + Save button)
 
             // Row 0: Header
             var headerPanel = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = 3,
-                RowCount = 2,
+                RowCount = 1,
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 Margin = new Padding(0, 0, 0, 3)
@@ -123,7 +124,6 @@ namespace MusicBeePlugin
             headerPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             headerPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             headerPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            headerPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             headerPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
             _trackLabel = new Label
@@ -165,7 +165,7 @@ namespace MusicBeePlugin
                 WrapContents = true,
                 BackColor = _panelColor,
                 Padding = new Padding(2),
-                Margin = new Padding(0, 3, 0, 0)
+                Margin = new Padding(0, 0, 0, 3)
             };
             _fileButtons.Controls.Add(MakeIconButton("↻", "Reload lyrics from currently playing track", (s, e) => ReloadFromNowPlayingWithPrompt()));
             var btnFetch = MakeButton("Fetch ▾", "Retrieve lyrics (MusicBee downloaded, LRCLIB, or Google search)", (s, e) =>
@@ -184,8 +184,6 @@ namespace MusicBeePlugin
             headerPanel.Controls.Add(_trackLabel, 0, 0);
             headerPanel.Controls.Add(_clockLabel, 1, 0);
             headerPanel.Controls.Add(_btnModeToggle, 2, 0);
-            headerPanel.Controls.Add(_fileButtons, 0, 1);
-            headerPanel.SetColumnSpan(_fileButtons, 3);
 
             // Row 1: Timeline controls
             _timelineBar = new FlowLayoutPanel
@@ -397,10 +395,11 @@ namespace MusicBeePlugin
             _bottomBar.Controls.Add(_btnSave, 1, 0);
 
             root.Controls.Add(headerPanel, 0, 0);
-            root.Controls.Add(_timelineBar, 0, 1);
-            root.Controls.Add(_syncBar, 0, 2);
-            root.Controls.Add(_grid, 0, 3);
-            root.Controls.Add(_bottomBar, 0, 4);
+            root.Controls.Add(_fileButtons, 0, 1);
+            root.Controls.Add(_timelineBar, 0, 2);
+            root.Controls.Add(_syncBar, 0, 3);
+            root.Controls.Add(_grid, 0, 4);
+            root.Controls.Add(_bottomBar, 0, 5);
             Controls.Add(root);
 
             _pollTimer = new Timer { Interval = 50 };
