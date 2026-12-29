@@ -42,6 +42,7 @@ namespace MusicBeePlugin
         private int _pendingSeekAttempts;
         private bool _updatingGrid;
         private List<int> _pendingMultiShiftSelection;
+        private int _deselectDisplayRowIndex = -1;
 
         // Loop selection state
         private bool _loopEnabled;
@@ -359,6 +360,7 @@ namespace MusicBeePlugin
             _grid.CellDoubleClick += Grid_CellDoubleClick;
             _grid.CellPainting += Grid_CellPainting;
             _grid.CellMouseDown += Grid_CellMouseDown;
+            _grid.CellClick += Grid_CellClick;
             _grid.CellContentClick += Grid_CellContentClick;
             _grid.SelectionChanged += Grid_SelectionChanged;
             _grid.KeyDown += Grid_KeyDown;
@@ -1184,12 +1186,43 @@ namespace MusicBeePlugin
         private void Grid_CellMouseDown(object sender, DataGridViewCellMouseEventArgs e)
         {
             _pendingMultiShiftSelection = null;
-            if (e.RowIndex < 0 || !IsShiftColumn(e.ColumnIndex)) return;
+            _deselectDisplayRowIndex = -1;
+
+            if (e.RowIndex < 0) return;
+
+            if (!_isEditMode && e.Button == MouseButtons.Left && e.Clicks == 1)
+            {
+                if (_grid.Rows[e.RowIndex].Selected && _grid.SelectedRows.Count == 1)
+                {
+                    _deselectDisplayRowIndex = e.RowIndex;
+                }
+                return;
+            }
+
+            if (!IsShiftColumn(e.ColumnIndex)) return;
 
             // Preserve multi-row selection if user clicks an inline shift button on one of the selected rows.
             if (_grid.SelectedRows.Count > 1 && _grid.Rows[e.RowIndex].Selected)
             {
                 _pendingMultiShiftSelection = GetSelectedRowIndices();
+            }
+        }
+
+        private void Grid_CellClick(object sender, DataGridViewCellEventArgs e)
+        {
+            if (!_isEditMode && e.RowIndex >= 0 && _deselectDisplayRowIndex == e.RowIndex)
+            {
+                _deselectDisplayRowIndex = -1;
+                _updatingGrid = true;
+                try
+                {
+                    _grid.ClearSelection();
+                    _grid.CurrentCell = null;
+                }
+                finally
+                {
+                    _updatingGrid = false;
+                }
             }
         }
 
