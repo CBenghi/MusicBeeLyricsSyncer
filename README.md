@@ -34,3 +34,7 @@ The compiled plugin DLL is output to `bin\Release\net48\mb_LyricsSyncer.dll`.
    - **Microsoft Store install**: `%LOCALAPPDATA%\Packages\50072StevenMayall.MusicBee_kcr266et74avj\LocalCache\Roaming\MusicBee\Plugins\`
 2. Restart MusicBee and enable **Lyrics Syncer** under **Edit → Preferences → Plugins**.
 3. Open **View → Arrange Panels** and dock **Lyrics Syncer** wherever you prefer.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE). `MusicBeeInterface.cs` is part of the official MusicBee Plugin SDK.
