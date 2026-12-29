@@ -69,6 +69,7 @@ namespace MusicBeePlugin
         private readonly Timer _pollTimer;
         private readonly Font _editGridFont = new Font("Segoe UI", 9.5f);
         private readonly Font _displayGridFont = new Font("Segoe UI", 10.5f);
+        private readonly Font _durationBadgeFont = new Font("Consolas", 8f);
 
         // Theme colors
         private Color _bgColor = Color.FromArgb(30, 30, 30);
@@ -420,8 +421,8 @@ namespace MusicBeePlugin
                 Width = 22,
                 ToolTipText = tooltip
             };
-            col.DefaultCellStyle.BackColor = _panelColor;
-            col.DefaultCellStyle.ForeColor = _fgColor;
+            col.DefaultCellStyle.BackColor = _bgColor;
+            col.DefaultCellStyle.ForeColor = BlendColor(_fgColor, _bgColor, 0.45);
             col.DefaultCellStyle.SelectionBackColor = _accentColor;
             col.DefaultCellStyle.SelectionForeColor = Color.White;
             col.DefaultCellStyle.Padding = new Padding(0);
@@ -491,6 +492,7 @@ namespace MusicBeePlugin
                 _fetchMenu?.Dispose();
                 _editGridFont?.Dispose();
                 _displayGridFont?.Dispose();
+                _durationBadgeFont?.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -1037,6 +1039,44 @@ namespace MusicBeePlugin
         private void Grid_CellPainting(object sender, DataGridViewCellPaintingEventArgs e)
         {
             if (e.RowIndex < 0 || e.RowIndex >= _doc.Lines.Count) return;
+
+            // Light, clean custom paint for inline shift buttons
+            if (IsShiftColumn(e.ColumnIndex))
+            {
+                e.Handled = true;
+                bool sel = (e.State & DataGridViewElementStates.Selected) != 0;
+                Color cellBg = sel
+                    ? BlendColor(_accentColor, _bgColor, 0.15)
+                    : BlendColor(_bgColor, _fgColor, 0.03);
+                Color glyphColor = sel
+                    ? Color.FromArgb(235, Color.White)
+                    : BlendColor(_fgColor, _bgColor, 0.45);
+                Color boxBorder = sel
+                    ? BlendColor(_accentColor, Color.White, 0.25)
+                    : BlendColor(_bgColor, _fgColor, 0.12);
+
+                using (var bgBrush = new SolidBrush(cellBg))
+                {
+                    e.Graphics.FillRectangle(bgBrush, e.CellBounds);
+                }
+
+                var innerRect = new Rectangle(e.CellBounds.Left + 1, e.CellBounds.Top + 1, Math.Max(1, e.CellBounds.Width - 3), Math.Max(1, e.CellBounds.Height - 3));
+                using (var borderPen = new Pen(boxBorder))
+                {
+                    e.Graphics.DrawRectangle(borderPen, innerRect);
+                }
+
+                string symbol = Convert.ToString(e.FormattedValue) ?? string.Empty;
+                TextRenderer.DrawText(
+                    e.Graphics,
+                    symbol,
+                    e.CellStyle.Font,
+                    e.CellBounds,
+                    glyphColor,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                return;
+            }
+
             if (e.ColumnIndex != ColTimeIdx && e.ColumnIndex != ColTextIdx) return;
 
             var line = _doc.Lines[e.RowIndex];
@@ -1102,6 +1142,43 @@ namespace MusicBeePlugin
             }
 
             e.Paint(e.ClipBounds, DataGridViewPaintParts.Border | DataGridViewPaintParts.ContentForeground);
+
+            // In Edit mode, draw the line's duration in milliseconds (greyed out) on the right side of the Lyrics cell.
+            if (e.ColumnIndex == ColTextIdx && _isEditMode)
+            {
+                int? durMs = _doc.GetLineDurationMs(e.RowIndex, _currentDurMs);
+                if (durMs.HasValue)
+                {
+                    string durLabel = $"{durMs.Value} ms";
+                    var textSize = TextRenderer.MeasureText(e.Graphics, durLabel, _durationBadgeFont, Size.Empty, TextFormatFlags.NoPadding);
+                    int badgeWidth = textSize.Width + 10;
+                    if (e.CellBounds.Width > badgeWidth + 24)
+                    {
+                        var badgeRect = new Rectangle(
+                            e.CellBounds.Right - badgeWidth - 2,
+                            e.CellBounds.Top + 1,
+                            badgeWidth,
+                            Math.Max(1, e.CellBounds.Height - 4));
+
+                        using (var badgeBg = new SolidBrush(Color.FromArgb(215, baseBg)))
+                        {
+                            e.Graphics.FillRectangle(badgeBg, badgeRect);
+                        }
+
+                        Color durColor = isSelected
+                            ? Color.FromArgb(200, Color.White)
+                            : BlendColor(_fgColor, _bgColor, 0.55);
+
+                        TextRenderer.DrawText(
+                            e.Graphics,
+                            durLabel,
+                            _durationBadgeFont,
+                            badgeRect,
+                            durColor,
+                            TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                    }
+                }
+            }
         }
 
         private void Grid_CellMouseDown(object sender, DataGridViewCellMouseEventArgs e)
@@ -1196,6 +1273,7 @@ namespace MusicBeePlugin
                 UpdateLoopRangeFromSelection(seekToStart: false);
             }
 
+            _grid.Invalidate();
             string sign = deltaMs >= 0 ? "+" : "";
             SetStatus($"Shifted {changed} line(s) by {sign}{deltaMs}ms.");
         }
@@ -1359,7 +1437,7 @@ namespace MusicBeePlugin
             _grid.Rows[nextRow].Selected = true;
             _grid.CurrentCell = _grid.Rows[nextRow].Cells[ColTimeIdx];
             EnsureRowVisibleWithContext(nextRow);
-            _grid.InvalidateRow(row);
+            _grid.Invalidate();
 
             if (_chkLoopSelection.Checked)
             {

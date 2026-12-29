@@ -375,6 +375,30 @@ namespace MusicBeePlugin
         }
 
         /// <summary>
+        /// Returns the duration in milliseconds from this timed line until the next timed line
+        /// (or until trackDurationMs for the last timed line), or null if unavailable.
+        /// </summary>
+        public int? GetLineDurationMs(int lineIndex, int trackDurationMs)
+        {
+            if (lineIndex < 0 || lineIndex >= Lines.Count) return null;
+            var startTs = Lines[lineIndex].TimestampMs;
+            if (!startTs.HasValue) return null;
+
+            int? nextTs = FindNextTimedMs(lineIndex);
+            if (nextTs.HasValue)
+            {
+                return Math.Max(0, nextTs.Value - startTs.Value);
+            }
+
+            if (trackDurationMs > startTs.Value)
+            {
+                return trackDurationMs - startTs.Value;
+            }
+
+            return null;
+        }
+
+        /// <summary>
         /// Returns the (startMs, endMs) time span for a timed line, or null if the line is untimed.
         /// </summary>
         public Tuple<int, int> GetLineTimeSpan(int lineIndex, int trackDurationMs)
