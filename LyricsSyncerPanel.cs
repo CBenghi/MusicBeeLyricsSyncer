@@ -304,7 +304,7 @@ namespace MusicBeePlugin
             _grid.CellPainting += Grid_CellPainting;
             _grid.CellMouseDown += Grid_CellMouseDown;
             _grid.CellContentClick += Grid_CellContentClick;
-            _grid.SelectionChanged += (s, e) => { if (_chkLoopSelection.Checked && !_updatingGrid) UpdateLoopRangeFromSelection(seekToStart: false); };
+            _grid.SelectionChanged += Grid_SelectionChanged;
             _grid.KeyDown += Grid_KeyDown;
 
             // Row 4: Bottom bar (Status + Save button)
@@ -742,6 +742,64 @@ namespace MusicBeePlugin
                 _updatingGrid = false;
             }
 
+            int focusRow = GetPrimarySelectedRow();
+            if (focusRow >= 0)
+            {
+                EnsureRowVisibleWithContext(focusRow);
+            }
+
+            if (_chkLoopSelection.Checked)
+            {
+                UpdateLoopRangeFromSelection(seekToStart: false);
+            }
+        }
+
+        private void EnsureRowVisibleWithContext(int rowIndex)
+        {
+            if (_grid.Rows.Count == 0 || rowIndex < 0 || rowIndex >= _grid.Rows.Count) return;
+
+            int visibleRows = _grid.DisplayedRowCount(includePartialRow: false);
+            if (visibleRows <= 1) return;
+
+            // Keep ~18% (15-20%) of the visible rows as context above and below the target line.
+            int margin = Math.Max(1, (int)Math.Round(visibleRows * 0.18));
+            if (margin * 2 >= visibleRows)
+            {
+                margin = Math.Max(0, (visibleRows - 1) / 2);
+            }
+
+            int first = _grid.FirstDisplayedScrollingRowIndex;
+            if (first < 0) first = 0;
+
+            int maxFirst = Math.Max(0, _grid.Rows.Count - visibleRows);
+            int targetFirst = first;
+
+            if (rowIndex < first + margin)
+            {
+                targetFirst = Math.Max(0, rowIndex - margin);
+            }
+            else if (rowIndex > first + visibleRows - 1 - margin)
+            {
+                targetFirst = Math.Min(maxFirst, rowIndex - (visibleRows - 1 - margin));
+            }
+
+            targetFirst = Math.Max(0, Math.Min(maxFirst, targetFirst));
+            if (targetFirst != first && targetFirst < _grid.Rows.Count)
+            {
+                _grid.FirstDisplayedScrollingRowIndex = targetFirst;
+            }
+        }
+
+        private void Grid_SelectionChanged(object sender, EventArgs e)
+        {
+            if (_updatingGrid) return;
+
+            int focusRow = GetPrimarySelectedRow();
+            if (focusRow >= 0 && (_grid.SelectedRows.Count <= 1 || Control.MouseButtons != MouseButtons.Left))
+            {
+                EnsureRowVisibleWithContext(focusRow);
+            }
+
             if (_chkLoopSelection.Checked)
             {
                 UpdateLoopRangeFromSelection(seekToStart: false);
@@ -802,11 +860,7 @@ namespace MusicBeePlugin
                         _grid.InvalidateRow(active);
                         if (_chkAutoFollow.Checked && !_grid.IsCurrentCellInEditMode && !_chkTapMode.Checked)
                         {
-                            int targetFirst = Math.Max(0, active - 3);
-                            if (targetFirst < _grid.Rows.Count)
-                            {
-                                _grid.FirstDisplayedScrollingRowIndex = targetFirst;
-                            }
+                            EnsureRowVisibleWithContext(active);
                         }
                     }
                 }
@@ -1078,6 +1132,7 @@ namespace MusicBeePlugin
             _grid.ClearSelection();
             _grid.Rows[nextRow].Selected = true;
             _grid.CurrentCell = _grid.Rows[nextRow].Cells[ColTimeIdx];
+            EnsureRowVisibleWithContext(nextRow);
             _grid.InvalidateRow(row);
 
             if (_chkLoopSelection.Checked)
