@@ -37,6 +37,8 @@ namespace MusicBeePlugin
         private int _lastHighlightedRow = -1;
         private int _currentPosMs;
         private int _currentDurMs;
+        private int? _pendingSeekMs;
+        private int _pendingSeekAttempts;
         private bool _updatingGrid;
         private List<int> _pendingMultiShiftSelection;
 
@@ -918,11 +920,32 @@ namespace MusicBeePlugin
 
                 if (!IsEditingNowPlayingTrack())
                 {
+                    if (_pendingSeekMs.HasValue && --_pendingSeekAttempts <= 0)
+                    {
+                        _pendingSeekMs = null;
+                    }
                     return;
                 }
 
-                int pos = _mbApi.Player_GetPosition();
                 int dur = _mbApi.NowPlaying_GetDuration();
+                if (_pendingSeekMs.HasValue)
+                {
+                    if ((state == Plugin.PlayState.Playing || state == Plugin.PlayState.Paused) && dur > 0)
+                    {
+                        int target = Math.Min(_pendingSeekMs.Value, Math.Max(0, dur - 50));
+                        if (_mbApi.Player_SetPosition(target))
+                        {
+                            _pendingSeekMs = null;
+                            _currentPosMs = target;
+                        }
+                    }
+                    if (_pendingSeekMs.HasValue && --_pendingSeekAttempts <= 0)
+                    {
+                        _pendingSeekMs = null;
+                    }
+                }
+
+                int pos = _mbApi.Player_GetPosition();
                 _currentPosMs = pos;
                 _currentDurMs = dur;
                 _clockLabel.Text = $"{LrcDocument.FormatClock(pos)} / {LrcDocument.FormatClock(dur)}";
@@ -1158,8 +1181,53 @@ namespace MusicBeePlugin
                 SetStatus($"Line {row + 1} does not have a timestamp yet.");
                 return;
             }
+
             int target = Math.Max(0, ts.Value + leadInMs);
-            _mbApi.Player_SetPosition(target);
+            var state = _mbApi.Player_GetPlayState();
+            bool sameTrack = IsEditingNowPlayingTrack();
+
+            if (!sameTrack && !string.IsNullOrEmpty(_currentFileUrl))
+            {
+                _pendingSeekMs = target;
+                _pendingSeekAttempts = 40;
+                _mbApi.NowPlayingList_PlayNow(_currentFileUrl);
+                SetStatus($"Starting track at line {row + 1} ({LrcDocument.FormatClock(target)})...");
+                return;
+            }
+
+            if (state == Plugin.PlayState.Stopped || state == Plugin.PlayState.Undefined)
+            {
+                _pendingSeekMs = target;
+                _pendingSeekAttempts = 40;
+                if (!string.IsNullOrEmpty(_currentFileUrl))
+                {
+                    _mbApi.NowPlayingList_PlayNow(_currentFileUrl);
+                }
+                else
+                {
+                    _mbApi.Player_PlayPause();
+                }
+                SetStatus($"Starting playback at line {row + 1} ({LrcDocument.FormatClock(target)})...");
+                return;
+            }
+
+            bool ok = _mbApi.Player_SetPosition(target);
+            if (!ok)
+            {
+                _pendingSeekMs = target;
+                _pendingSeekAttempts = 40;
+                _mbApi.Player_PlayPause();
+                SetStatus($"Starting playback at line {row + 1} ({LrcDocument.FormatClock(target)})...");
+                return;
+            }
+
+            _pendingSeekMs = null;
+            _currentPosMs = target;
+            _clockLabel.Text = $"{LrcDocument.FormatClock(target)} / {LrcDocument.FormatClock(_currentDurMs)}";
+            int oldRow = _lastHighlightedRow;
+            _lastHighlightedRow = _doc.FindActiveLineIndex(target);
+            if (oldRow >= 0 && oldRow < _grid.Rows.Count) _grid.InvalidateRow(oldRow);
+            if (_lastHighlightedRow >= 0 && _lastHighlightedRow < _grid.Rows.Count) _grid.InvalidateRow(_lastHighlightedRow);
             SetStatus($"Jumped to line {row + 1} ({LrcDocument.FormatClock(target)}).");
         }
 
