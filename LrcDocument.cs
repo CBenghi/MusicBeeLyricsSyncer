@@ -41,6 +41,8 @@ namespace MusicBeePlugin
         public List<string> Headers { get; } = new List<string>();
         public List<LrcLine> Lines { get; } = new List<LrcLine>();
 
+        public bool HasTimedLyrics => Lines.Any(l => l.TimestampMs.HasValue);
+
         public static LrcDocument Parse(string rawText)
         {
             var doc = new LrcDocument();

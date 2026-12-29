@@ -22,6 +22,7 @@ namespace MusicBeePlugin
         private const int ColShiftFwdFineIdx = 4;
         private const int ColShiftFwdCoarseIdx = 5;
         private const int ColTextIdx = 6;
+        private const int ToolbarControlHeight = 26;
 
         private static readonly HttpClient SharedHttpClient = CreateHttpClient();
 
@@ -52,6 +53,7 @@ namespace MusicBeePlugin
         private readonly Label _trackLabel;
         private readonly Label _clockLabel;
         private readonly Button _btnModeToggle;
+        private readonly Button _btnSave;
         private readonly FlowLayoutPanel _fileButtons;
         private readonly FlowLayoutPanel _timelineBar;
         private readonly FlowLayoutPanel _syncBar;
@@ -113,34 +115,40 @@ namespace MusicBeePlugin
                 ColumnCount = 3,
                 RowCount = 2,
                 AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 Margin = new Padding(0, 0, 0, 3)
             };
             headerPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             headerPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             headerPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            headerPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            headerPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
             _trackLabel = new Label
             {
                 Text = "No track playing",
                 AutoEllipsis = true,
                 Dock = DockStyle.Fill,
+                MinimumSize = new Size(0, ToolbarControlHeight),
                 Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
                 ForeColor = _fgColor,
-                TextAlign = ContentAlignment.MiddleLeft
+                TextAlign = ContentAlignment.MiddleLeft,
+                Margin = new Padding(0, 2, 4, 2)
             };
 
             _clockLabel = new Label
             {
                 Text = "00:00.00 / 00:00.00",
                 AutoSize = true,
+                MinimumSize = new Size(0, ToolbarControlHeight),
                 Font = new Font("Consolas", 9.5f, FontStyle.Bold),
                 ForeColor = _fgColor,
                 TextAlign = ContentAlignment.MiddleRight,
-                Padding = new Padding(6, 4, 4, 2)
+                Margin = new Padding(4, 2, 6, 2)
             };
 
             _btnModeToggle = MakeButton("Display", "Switch between Edit mode and clean Display mode", (s, e) => SetEditMode(!_isEditMode));
-            _btnModeToggle.Margin = new Padding(2, 1, 0, 1);
+            _btnModeToggle.Margin = new Padding(0, 2, 0, 2);
 
             _fetchMenu = new ContextMenuStrip();
             _fetchMenu.Items.Add("Get MusicBee Downloaded Lyrics", null, (s, e) => FetchFromMusicBeeDownloaded());
@@ -151,8 +159,11 @@ namespace MusicBeePlugin
             {
                 Dock = DockStyle.Fill,
                 AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 WrapContents = true,
-                Margin = new Padding(0, 2, 0, 0)
+                BackColor = _panelColor,
+                Padding = new Padding(2),
+                Margin = new Padding(0, 3, 0, 0)
             };
             _fileButtons.Controls.Add(MakeIconButton("↻", "Reload lyrics from currently playing track", (s, e) => ReloadFromNowPlayingWithPrompt()));
             var btnFetch = MakeButton("Fetch ▾", "Retrieve lyrics (MusicBee downloaded, LRCLIB, or Google search)", (s, e) =>
@@ -179,6 +190,7 @@ namespace MusicBeePlugin
             {
                 Dock = DockStyle.Fill,
                 AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 WrapContents = true,
                 BackColor = _panelColor,
                 Padding = new Padding(2),
@@ -198,8 +210,10 @@ namespace MusicBeePlugin
             {
                 Text = "Loop selection",
                 AutoSize = true,
+                MinimumSize = new Size(0, ToolbarControlHeight),
+                TextAlign = ContentAlignment.MiddleLeft,
                 ForeColor = _fgColor,
-                Margin = new Padding(6, 5, 2, 2)
+                Margin = new Padding(6, 2, 4, 2)
             };
             _chkLoopSelection.CheckedChanged += (s, e) => UpdateLoopRangeFromSelection(seekToStart: true);
             _timelineBar.Controls.Add(_chkLoopSelection);
@@ -209,6 +223,7 @@ namespace MusicBeePlugin
             {
                 Dock = DockStyle.Fill,
                 AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 WrapContents = true,
                 BackColor = _panelColor,
                 Padding = new Padding(2),
@@ -221,8 +236,10 @@ namespace MusicBeePlugin
             {
                 Text = "Δms:",
                 AutoSize = true,
+                MinimumSize = new Size(0, ToolbarControlHeight),
+                TextAlign = ContentAlignment.MiddleLeft,
                 ForeColor = _fgColor,
-                Margin = new Padding(4, 6, 2, 2)
+                Margin = new Padding(6, 2, 2, 2)
             };
             _toolTip.SetToolTip(lblOffset, "Reaction-time offset in milliseconds applied when stamping");
 
@@ -235,7 +252,7 @@ namespace MusicBeePlugin
                 Width = 58,
                 BackColor = _bgColor,
                 ForeColor = _fgColor,
-                Margin = new Padding(0, 3, 4, 2)
+                Margin = new Padding(0, 4, 4, 2)
             };
             _toolTip.SetToolTip(_numReactionOffset, "Reaction-time offset in milliseconds applied when stamping");
             _syncBar.Controls.Add(lblOffset);
@@ -246,8 +263,10 @@ namespace MusicBeePlugin
                 Text = "Tap (Space)",
                 Checked = true, // Default ON
                 AutoSize = true,
+                MinimumSize = new Size(0, ToolbarControlHeight),
+                TextAlign = ContentAlignment.MiddleLeft,
                 ForeColor = _fgColor,
-                Margin = new Padding(2, 5, 4, 2)
+                Margin = new Padding(4, 2, 4, 2)
             };
             _toolTip.SetToolTip(_chkTapMode, "Press Spacebar to stamp the current line and advance");
             _syncBar.Controls.Add(_chkTapMode);
@@ -257,8 +276,10 @@ namespace MusicBeePlugin
                 Text = "Follow",
                 Checked = true,
                 AutoSize = true,
+                MinimumSize = new Size(0, ToolbarControlHeight),
+                TextAlign = ContentAlignment.MiddleLeft,
                 ForeColor = _fgColor,
-                Margin = new Padding(2, 5, 6, 2)
+                Margin = new Padding(2, 2, 6, 2)
             };
             _syncBar.Controls.Add(_chkAutoFollow);
 
@@ -365,12 +386,12 @@ namespace MusicBeePlugin
                 Padding = new Padding(4, 3, 4, 3)
             };
 
-            var btnSave = MakeButton("Save", "Save synced LRC to the track's embedded Lyrics tag (Ctrl+S)", (s, e) => SaveToTrackTag(), isPrimary: true);
-            btnSave.Padding = new Padding(10, 2, 10, 2);
-            btnSave.Margin = new Padding(4, 2, 3, 2);
+            _btnSave = MakeButton("Save", "Save synced LRC to the track's embedded Lyrics tag (Ctrl+S)", (s, e) => SaveToTrackTag(), isPrimary: false);
+            _btnSave.Padding = new Padding(10, 0, 10, 0);
+            _btnSave.Margin = new Padding(4, 2, 3, 2);
 
             _bottomBar.Controls.Add(_statusLabel, 0, 0);
-            _bottomBar.Controls.Add(btnSave, 1, 0);
+            _bottomBar.Controls.Add(_btnSave, 1, 0);
 
             root.Controls.Add(headerPanel, 0, 0);
             root.Controls.Add(_timelineBar, 0, 1);
@@ -532,6 +553,14 @@ namespace MusicBeePlugin
             return base.ProcessCmdKey(ref msg, keyData);
         }
 
+        private static Color BlendColor(Color baseColor, Color targetColor, double amount)
+        {
+            int r = (int)Math.Round(baseColor.R + (targetColor.R - baseColor.R) * amount);
+            int g = (int)Math.Round(baseColor.G + (targetColor.G - baseColor.G) * amount);
+            int b = (int)Math.Round(baseColor.B + (targetColor.B - baseColor.B) * amount);
+            return Color.FromArgb(255, Math.Max(0, Math.Min(255, r)), Math.Max(0, Math.Min(255, g)), Math.Max(0, Math.Min(255, b)));
+        }
+
         private void LoadSkinColors()
         {
             try
@@ -550,11 +579,11 @@ namespace MusicBeePlugin
 
                 bool isLight = _bgColor.GetBrightness() > 0.5f;
                 _panelColor = isLight
-                    ? ControlPaint.Dark(_bgColor, 0.06f)
-                    : ControlPaint.Light(_bgColor, 0.12f);
+                    ? BlendColor(_bgColor, Color.Black, 0.05)
+                    : BlendColor(_bgColor, Color.White, 0.07);
                 _borderColor = isLight
-                    ? ControlPaint.Dark(_bgColor, 0.2f)
-                    : ControlPaint.Light(_bgColor, 0.25f);
+                    ? BlendColor(_bgColor, Color.Black, 0.20)
+                    : BlendColor(_bgColor, Color.White, 0.18);
                 _activeRowColor = isLight
                     ? Color.FromArgb(224, 242, 230)
                     : Color.FromArgb(40, 66, 52);
@@ -583,11 +612,15 @@ namespace MusicBeePlugin
             {
                 Text = text,
                 AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                MinimumSize = new Size(0, ToolbarControlHeight),
+                MaximumSize = new Size(0, ToolbarControlHeight),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = isPrimary ? _accentColor : _bgColor,
                 ForeColor = isPrimary ? Color.White : _fgColor,
-                Padding = new Padding(3, 1, 3, 1),
-                Margin = new Padding(1, 2, 1, 2),
+                Padding = new Padding(6, 0, 6, 0),
+                Margin = new Padding(2, 2, 2, 2),
+                TextAlign = ContentAlignment.MiddleCenter,
                 Cursor = Cursors.Hand
             };
             btn.FlatAppearance.BorderColor = _borderColor;
@@ -602,13 +635,13 @@ namespace MusicBeePlugin
             {
                 Text = symbol,
                 Width = 28,
-                Height = 24,
+                Height = ToolbarControlHeight,
                 FlatStyle = FlatStyle.Flat,
                 Font = new Font("Segoe UI Symbol", 9.5f, FontStyle.Regular),
                 BackColor = isPrimary ? _accentColor : _bgColor,
                 ForeColor = isPrimary ? Color.White : _fgColor,
                 Padding = new Padding(0),
-                Margin = new Padding(1, 2, 1, 2),
+                Margin = new Padding(2, 2, 2, 2),
                 TextAlign = ContentAlignment.MiddleCenter,
                 Cursor = Cursors.Hand
             };
@@ -631,6 +664,14 @@ namespace MusicBeePlugin
         private void UpdateTrackLabel()
         {
             _trackLabel.Text = _isDirty ? "* " + _currentTrackDisplay : _currentTrackDisplay;
+            UpdateSaveButtonState();
+        }
+
+        private void UpdateSaveButtonState()
+        {
+            if (_btnSave == null) return;
+            _btnSave.BackColor = _isDirty ? _accentColor : _bgColor;
+            _btnSave.ForeColor = _isDirty ? Color.White : _fgColor;
         }
 
         public void OnTrackChanged()
@@ -756,6 +797,7 @@ namespace MusicBeePlugin
                     _lastHighlightedRow = -1;
                     _chkLoopSelection.Checked = false;
                     UpdateTrackLabel();
+                    SetEditMode(true);
                     RefreshGrid(selectRow: _doc.Lines.Count > 0 ? 0 : -1);
                     SetStatus($"Restored unsaved draft ({_doc.Lines.Count} line(s)).");
                     return;
@@ -777,6 +819,7 @@ namespace MusicBeePlugin
                 _lastHighlightedRow = -1;
                 _chkLoopSelection.Checked = false;
                 UpdateTrackLabel();
+                SetEditMode(!_doc.HasTimedLyrics);
                 RefreshGrid(selectRow: _doc.Lines.Count > 0 ? 0 : -1);
                 SetStatus($"Loaded {_doc.Lines.Count} line(s).");
             }
