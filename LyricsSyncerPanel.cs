@@ -10,6 +10,14 @@ namespace MusicBeePlugin
 {
     public sealed class LyricsSyncerPanel : UserControl
     {
+        private const int ColIndexIdx = 0;
+        private const int ColTimeIdx = 1;
+        private const int ColShiftBackCoarseIdx = 2;
+        private const int ColShiftBackFineIdx = 3;
+        private const int ColShiftFwdFineIdx = 4;
+        private const int ColShiftFwdCoarseIdx = 5;
+        private const int ColTextIdx = 6;
+
         private readonly Plugin.MusicBeeApiInterface _mbApi;
         private readonly LrcHistory _history = new LrcHistory();
         private readonly Dictionary<string, LrcDocument> _drafts = new Dictionary<string, LrcDocument>(StringComparer.OrdinalIgnoreCase);
@@ -22,6 +30,7 @@ namespace MusicBeePlugin
         private int _currentPosMs;
         private int _currentDurMs;
         private bool _updatingGrid;
+        private List<int> _pendingMultiShiftSelection;
 
         // Loop selection state
         private bool _loopEnabled;
@@ -29,13 +38,13 @@ namespace MusicBeePlugin
         private int _loopEndMs;
 
         // UI controls
+        private readonly ToolTip _toolTip;
         private readonly Label _trackLabel;
         private readonly Label _clockLabel;
         private readonly Button _btnPlayPause;
         private readonly CheckBox _chkTapMode;
         private readonly CheckBox _chkAutoFollow;
         private readonly CheckBox _chkLoopSelection;
-        private readonly CheckBox _chkShiftAll;
         private readonly NumericUpDown _numReactionOffset;
         private readonly DataGridView _grid;
         private readonly Label _statusLabel;
@@ -56,6 +65,7 @@ namespace MusicBeePlugin
         public LyricsSyncerPanel(Plugin.MusicBeeApiInterface mbApi)
         {
             _mbApi = mbApi;
+            _toolTip = new ToolTip();
             Dock = DockStyle.Fill;
             DoubleBuffered = true;
             LoadSkinColors();
@@ -68,16 +78,15 @@ namespace MusicBeePlugin
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = 1,
-                RowCount = 6,
+                RowCount = 5,
                 Padding = new Padding(4),
                 BackColor = _bgColor
             };
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize)); // 0: Track + Clock + File actions
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize)); // 1: Timeline nudge + loop
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize)); // 2: Tap-to-sync + offset
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize)); // 3: Distribute & Shift utilities
-            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f)); // 4: Lyrics grid
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize)); // 5: Status bar
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));     // 0: Track + Clock + Compact file/edit actions
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));     // 1: Timeline controls + Loop selection
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));     // 2: Sync & Distribute toolbar
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f)); // 3: Lyrics grid (with inline shift buttons)
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));     // 4: Bottom bar (Status + Save button)
 
             // Row 0: Header
             var headerPanel = new TableLayoutPanel
@@ -86,7 +95,7 @@ namespace MusicBeePlugin
                 ColumnCount = 2,
                 RowCount = 2,
                 AutoSize = true,
-                Margin = new Padding(0, 0, 0, 4)
+                Margin = new Padding(0, 0, 0, 3)
             };
             headerPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             headerPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -118,12 +127,13 @@ namespace MusicBeePlugin
                 WrapContents = true,
                 Margin = new Padding(0, 2, 0, 0)
             };
-            fileButtons.Controls.Add(MakeButton("Reload", "Load lyrics from the currently playing track", (s, e) => ReloadFromNowPlayingWithPrompt()));
+            fileButtons.Controls.Add(MakeIconButton("↻", "Reload lyrics from currently playing track", (s, e) => ReloadFromNowPlayingWithPrompt()));
             fileButtons.Controls.Add(MakeButton("Paste", "Replace editor with plain/LRC lyrics from clipboard", (s, e) => PasteLyricsFromClipboard()));
-            fileButtons.Controls.Add(MakeButton("Save Tag", "Save synced LRC to the track's embedded Lyrics tag (Ctrl+S)", (s, e) => SaveToTrackTag(), isPrimary: true));
-            fileButtons.Controls.Add(MakeButton("Export .lrc", "Save a sidecar .lrc file next to the audio file", (s, e) => ExportSidecarLrc()));
-            fileButtons.Controls.Add(MakeButton("Undo", "Undo last edit (Ctrl+Z)", (s, e) => DoUndo()));
-            fileButtons.Controls.Add(MakeButton("Redo", "Redo edit (Ctrl+Y)", (s, e) => DoRedo()));
+            fileButtons.Controls.Add(MakeButton(".lrc", "Export sidecar .lrc file next to audio file", (s, e) => ExportSidecarLrc()));
+            fileButtons.Controls.Add(MakeIconButton("↩", "Undo last edit (Ctrl+Z)", (s, e) => DoUndo()));
+            fileButtons.Controls.Add(MakeIconButton("↪", "Redo edit (Ctrl+Y)", (s, e) => DoRedo()));
+            fileButtons.Controls.Add(MakeIconButton("+", "Insert blank line below selection", (s, e) => InsertLineBelow()));
+            fileButtons.Controls.Add(MakeIconButton("−", "Delete selected line(s)", (s, e) => DeleteSelectedLines()));
 
             headerPanel.Controls.Add(_trackLabel, 0, 0);
             headerPanel.Controls.Add(_clockLabel, 1, 0);
@@ -137,18 +147,18 @@ namespace MusicBeePlugin
                 AutoSize = true,
                 WrapContents = true,
                 BackColor = _panelColor,
-                Padding = new Padding(3),
-                Margin = new Padding(0, 0, 0, 4)
+                Padding = new Padding(2),
+                Margin = new Padding(0, 0, 0, 3)
             };
-            timelineBar.Controls.Add(MakeButton("-5s", "Seek backward 5 seconds", (s, e) => SeekRelative(-5000)));
-            timelineBar.Controls.Add(MakeButton("-1s", "Seek backward 1 second (Alt+Left)", (s, e) => SeekRelative(-1000)));
-            timelineBar.Controls.Add(MakeButton("-250ms", "Seek backward 250 ms (Ctrl+Alt+Left)", (s, e) => SeekRelative(-250)));
-            _btnPlayPause = MakeButton("Play/Pause", "Toggle playback", (s, e) => TogglePlayPause(), isPrimary: true);
+            timelineBar.Controls.Add(MakeIconButton("⏮", "Seek backward 5s", (s, e) => SeekRelative(-5000)));
+            timelineBar.Controls.Add(MakeIconButton("⏪", "Seek backward 1s (Alt+Left)", (s, e) => SeekRelative(-1000)));
+            timelineBar.Controls.Add(MakeIconButton("‹", "Seek backward 250ms (Ctrl+Alt+Left)", (s, e) => SeekRelative(-250)));
+            _btnPlayPause = MakeIconButton("▶", "Play / Pause", (s, e) => TogglePlayPause(), isPrimary: true);
             timelineBar.Controls.Add(_btnPlayPause);
-            timelineBar.Controls.Add(MakeButton("+250ms", "Seek forward 250 ms (Ctrl+Alt+Right)", (s, e) => SeekRelative(250)));
-            timelineBar.Controls.Add(MakeButton("+1s", "Seek forward 1 second (Alt+Right)", (s, e) => SeekRelative(1000)));
-            timelineBar.Controls.Add(MakeButton("+5s", "Seek forward 5 seconds", (s, e) => SeekRelative(5000)));
-            timelineBar.Controls.Add(MakeButton("Jump -0.5s", "Jump to selected line's timestamp with 0.5s lead-in", (s, e) => JumpToSelectedLine(-500)));
+            timelineBar.Controls.Add(MakeIconButton("›", "Seek forward 250ms (Ctrl+Alt+Right)", (s, e) => SeekRelative(250)));
+            timelineBar.Controls.Add(MakeIconButton("⏩", "Seek forward 1s (Alt+Right)", (s, e) => SeekRelative(1000)));
+            timelineBar.Controls.Add(MakeIconButton("⏭", "Seek forward 5s", (s, e) => SeekRelative(5000)));
+            timelineBar.Controls.Add(MakeButton("⌖ -0.5s", "Jump to selected line with 0.5s lead-in", (s, e) => JumpToSelectedLine(-500)));
 
             _chkLoopSelection = new CheckBox
             {
@@ -160,48 +170,52 @@ namespace MusicBeePlugin
             _chkLoopSelection.CheckedChanged += (s, e) => UpdateLoopRangeFromSelection(seekToStart: true);
             timelineBar.Controls.Add(_chkLoopSelection);
 
-            // Row 2: Tap-to-sync bar
+            // Row 2: Sync & Distribute toolbar
             var syncBar = new FlowLayoutPanel
             {
                 Dock = DockStyle.Fill,
                 AutoSize = true,
                 WrapContents = true,
                 BackColor = _panelColor,
-                Padding = new Padding(3),
-                Margin = new Padding(0, 0, 0, 4)
+                Padding = new Padding(2),
+                Margin = new Padding(0, 0, 0, 3)
             };
-            syncBar.Controls.Add(MakeButton("Stamp & Next", "Stamp current time on selected line and move to next (Ctrl+Enter, or Space in Tap Mode)", (s, e) => StampSelectedLine(advance: true), isPrimary: true));
-            syncBar.Controls.Add(MakeButton("Stamp Only", "Stamp current time without advancing", (s, e) => StampSelectedLine(advance: false)));
-            syncBar.Controls.Add(MakeButton("Clear Time", "Remove timestamp from selected line(s)", (s, e) => ClearSelectedTimestamps()));
+            syncBar.Controls.Add(MakeButton("● Stamp", "Stamp current time & move to next line (Space in Tap Mode, or Ctrl+Enter)", (s, e) => StampSelectedLine(advance: true), isPrimary: true));
+            syncBar.Controls.Add(MakeIconButton("✕", "Clear timestamp on selected line(s) (Delete)", (s, e) => ClearSelectedTimestamps()));
 
             var lblOffset = new Label
             {
-                Text = "Offset(ms):",
+                Text = "Δms:",
                 AutoSize = true,
                 ForeColor = _fgColor,
-                Margin = new Padding(6, 6, 2, 2)
+                Margin = new Padding(4, 6, 2, 2)
             };
+            _toolTip.SetToolTip(lblOffset, "Reaction-time offset in milliseconds applied when stamping");
+
             _numReactionOffset = new NumericUpDown
             {
                 Minimum = -1000,
                 Maximum = 1000,
                 Increment = 25,
                 Value = -150,
-                Width = 62,
+                Width = 58,
                 BackColor = _bgColor,
                 ForeColor = _fgColor,
                 Margin = new Padding(0, 3, 4, 2)
             };
+            _toolTip.SetToolTip(_numReactionOffset, "Reaction-time offset in milliseconds applied when stamping");
             syncBar.Controls.Add(lblOffset);
             syncBar.Controls.Add(_numReactionOffset);
 
             _chkTapMode = new CheckBox
             {
-                Text = "Tap Mode (Space)",
+                Text = "Tap (Space)",
+                Checked = true, // Default ON
                 AutoSize = true,
                 ForeColor = _fgColor,
-                Margin = new Padding(4, 5, 4, 2)
+                Margin = new Padding(2, 5, 4, 2)
             };
+            _toolTip.SetToolTip(_chkTapMode, "Press Spacebar to stamp the current line and advance");
             syncBar.Controls.Add(_chkTapMode);
 
             _chkAutoFollow = new CheckBox
@@ -210,41 +224,15 @@ namespace MusicBeePlugin
                 Checked = true,
                 AutoSize = true,
                 ForeColor = _fgColor,
-                Margin = new Padding(4, 5, 2, 2)
+                Margin = new Padding(2, 5, 6, 2)
             };
             syncBar.Controls.Add(_chkAutoFollow);
 
-            // Row 3: Distribute & Shift utilities
-            var utilBar = new FlowLayoutPanel
-            {
-                Dock = DockStyle.Fill,
-                AutoSize = true,
-                WrapContents = true,
-                BackColor = _panelColor,
-                Padding = new Padding(3),
-                Margin = new Padding(0, 0, 0, 4)
-            };
-            utilBar.Controls.Add(MakeButton("Distribute (Length)", "Distribute intermediate timestamps between first & last selected lines proportionally by text length", (s, e) => DistributeSelection(proportional: true)));
-            utilBar.Controls.Add(MakeButton("Distribute (Even)", "Distribute intermediate timestamps evenly between first & last selected lines", (s, e) => DistributeSelection(proportional: false)));
-            utilBar.Controls.Add(MakeButton("Fill All Gaps", "Interpolate all untimed gaps between timed anchors across the whole song (by length)", (s, e) => FillAllGaps()));
-            utilBar.Controls.Add(MakeButton("Shift -250ms", "Shift timestamps earlier by 250ms", (s, e) => ShiftLines(-250)));
-            utilBar.Controls.Add(MakeButton("Shift -50ms", "Shift timestamps earlier by 50ms", (s, e) => ShiftLines(-50)));
-            utilBar.Controls.Add(MakeButton("Shift +50ms", "Shift timestamps later by 50ms", (s, e) => ShiftLines(50)));
-            utilBar.Controls.Add(MakeButton("Shift +250ms", "Shift timestamps later by 250ms", (s, e) => ShiftLines(250)));
+            syncBar.Controls.Add(MakeButton("⇿ Len", "Distribute intermediate timestamps between first & last selected lines proportionally by text length", (s, e) => DistributeSelection(proportional: true)));
+            syncBar.Controls.Add(MakeButton("⇿ Even", "Distribute intermediate timestamps evenly between first & last selected lines", (s, e) => DistributeSelection(proportional: false)));
+            syncBar.Controls.Add(MakeButton("⇿ Gaps", "Interpolate all untimed gaps between timed anchors across the whole song", (s, e) => FillAllGaps()));
 
-            _chkShiftAll = new CheckBox
-            {
-                Text = "Shift All",
-                AutoSize = true,
-                ForeColor = _fgColor,
-                Margin = new Padding(4, 5, 4, 2)
-            };
-            utilBar.Controls.Add(_chkShiftAll);
-
-            utilBar.Controls.Add(MakeButton("+Line", "Insert an empty line below selection", (s, e) => InsertLineBelow()));
-            utilBar.Controls.Add(MakeButton("-Line", "Delete selected line(s)", (s, e) => DeleteSelectedLines()));
-
-            // Row 4: Lyrics DataGridView
+            // Row 3: Lyrics DataGridView
             _grid = new DataGridView
             {
                 Dock = DockStyle.Fill,
@@ -254,6 +242,7 @@ namespace MusicBeePlugin
                 RowHeadersVisible = false,
                 MultiSelect = true,
                 SelectionMode = DataGridViewSelectionMode.FullRowSelect,
+                EditMode = DataGridViewEditMode.EditOnF2,
                 BackgroundColor = _bgColor,
                 GridColor = _borderColor,
                 BorderStyle = BorderStyle.FixedSingle,
@@ -262,7 +251,6 @@ namespace MusicBeePlugin
                 ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize
             };
 
-            // Enable DoubleBuffered on DataGridView to prevent flicker during live progress painting.
             typeof(DataGridView).InvokeMember(
                 "DoubleBuffered",
                 BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.SetProperty,
@@ -285,51 +273,76 @@ namespace MusicBeePlugin
                 Name = "ColIndex",
                 HeaderText = "#",
                 ReadOnly = true,
-                FillWeight = 10,
-                MinimumWidth = 30
+                AutoSizeMode = DataGridViewAutoSizeColumnMode.None,
+                Width = 30
             };
             var colTime = new DataGridViewTextBoxColumn
             {
                 Name = "ColTime",
                 HeaderText = "Time",
-                FillWeight = 24,
-                MinimumWidth = 82
+                AutoSizeMode = DataGridViewAutoSizeColumnMode.None,
+                Width = 82
             };
             colTime.DefaultCellStyle.Font = new Font("Consolas", 9f);
+
+            var colBackCoarse = MakeInlineShiftColumn("ColShiftBackCoarse", "«", "Shift -250ms (acts on all selected lines)");
+            var colBackFine = MakeInlineShiftColumn("ColShiftBackFine", "‹", "Shift -50ms (acts on all selected lines)");
+            var colFwdFine = MakeInlineShiftColumn("ColShiftFwdFine", "›", "Shift +50ms (acts on all selected lines)");
+            var colFwdCoarse = MakeInlineShiftColumn("ColShiftFwdCoarse", "»", "Shift +250ms (acts on all selected lines)");
 
             var colText = new DataGridViewTextBoxColumn
             {
                 Name = "ColText",
-                HeaderText = "Lyrics",
-                FillWeight = 66,
-                MinimumWidth = 120
+                HeaderText = "Lyrics (double-click to jump, F2 to edit)",
+                FillWeight = 100,
+                MinimumWidth = 100
             };
 
-            _grid.Columns.AddRange(colIndex, colTime, colText);
+            _grid.Columns.AddRange(colIndex, colTime, colBackCoarse, colBackFine, colFwdFine, colFwdCoarse, colText);
             _grid.CellEndEdit += Grid_CellEndEdit;
             _grid.CellDoubleClick += Grid_CellDoubleClick;
             _grid.CellPainting += Grid_CellPainting;
+            _grid.CellMouseDown += Grid_CellMouseDown;
+            _grid.CellContentClick += Grid_CellContentClick;
             _grid.SelectionChanged += (s, e) => { if (_chkLoopSelection.Checked && !_updatingGrid) UpdateLoopRangeFromSelection(seekToStart: false); };
             _grid.KeyDown += Grid_KeyDown;
 
-            // Row 5: Status bar
+            // Row 4: Bottom bar (Status + Save button)
+            var bottomBar = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 2,
+                RowCount = 1,
+                AutoSize = true,
+                Margin = new Padding(0, 4, 0, 0),
+                BackColor = _panelColor
+            };
+            bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
             _statusLabel = new Label
             {
-                Text = "Ready. Tip: Enable 'Tap Mode' to stamp lines with Spacebar, or select lines and toggle 'Loop selection'.",
+                Text = "Ready. Tap Mode is ON (Space to stamp). Double-click any line to jump.",
                 AutoEllipsis = true,
                 Dock = DockStyle.Fill,
                 ForeColor = _fgColor,
                 BackColor = _panelColor,
-                Padding = new Padding(4, 3, 4, 3),
-                Margin = new Padding(0, 4, 0, 0)
+                TextAlign = ContentAlignment.MiddleLeft,
+                Padding = new Padding(4, 3, 4, 3)
             };
+
+            var btnSave = MakeButton("Save", "Save synced LRC to the track's embedded Lyrics tag (Ctrl+S)", (s, e) => SaveToTrackTag(), isPrimary: true);
+            btnSave.Padding = new Padding(10, 2, 10, 2);
+            btnSave.Margin = new Padding(4, 2, 3, 2);
+
+            bottomBar.Controls.Add(_statusLabel, 0, 0);
+            bottomBar.Controls.Add(btnSave, 1, 0);
 
             root.Controls.Add(headerPanel, 0, 0);
             root.Controls.Add(timelineBar, 0, 1);
             root.Controls.Add(syncBar, 0, 2);
-            root.Controls.Add(utilBar, 0, 3);
-            root.Controls.Add(_grid, 0, 4);
-            root.Controls.Add(_statusLabel, 0, 5);
+            root.Controls.Add(_grid, 0, 3);
+            root.Controls.Add(bottomBar, 0, 4);
             Controls.Add(root);
 
             _pollTimer = new Timer { Interval = 50 };
@@ -339,12 +352,40 @@ namespace MusicBeePlugin
             LoadCurrentTrackLyrics(forceReload: true);
         }
 
+        private DataGridViewButtonColumn MakeInlineShiftColumn(string name, string symbol, string tooltip)
+        {
+            var col = new DataGridViewButtonColumn
+            {
+                Name = name,
+                HeaderText = symbol,
+                Text = symbol,
+                UseColumnTextForButtonValue = true,
+                FlatStyle = FlatStyle.Flat,
+                AutoSizeMode = DataGridViewAutoSizeColumnMode.None,
+                Width = 22,
+                ToolTipText = tooltip
+            };
+            col.DefaultCellStyle.BackColor = _panelColor;
+            col.DefaultCellStyle.ForeColor = _fgColor;
+            col.DefaultCellStyle.SelectionBackColor = _accentColor;
+            col.DefaultCellStyle.SelectionForeColor = Color.White;
+            col.DefaultCellStyle.Padding = new Padding(0);
+            col.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
+            return col;
+        }
+
+        private static bool IsShiftColumn(int columnIndex)
+        {
+            return columnIndex >= ColShiftBackCoarseIdx && columnIndex <= ColShiftFwdCoarseIdx;
+        }
+
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
                 _pollTimer?.Stop();
                 _pollTimer?.Dispose();
+                _toolTip?.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -454,14 +495,35 @@ namespace MusicBeePlugin
                 FlatStyle = FlatStyle.Flat,
                 BackColor = isPrimary ? _accentColor : _bgColor,
                 ForeColor = isPrimary ? Color.White : _fgColor,
-                Padding = new Padding(4, 1, 4, 1),
-                Margin = new Padding(2),
+                Padding = new Padding(3, 1, 3, 1),
+                Margin = new Padding(1, 2, 1, 2),
                 Cursor = Cursors.Hand
             };
             btn.FlatAppearance.BorderColor = _borderColor;
             btn.Click += onClick;
-            var tip = new ToolTip();
-            tip.SetToolTip(btn, tooltip);
+            _toolTip.SetToolTip(btn, tooltip);
+            return btn;
+        }
+
+        private Button MakeIconButton(string symbol, string tooltip, EventHandler onClick, bool isPrimary = false)
+        {
+            var btn = new Button
+            {
+                Text = symbol,
+                Width = 28,
+                Height = 24,
+                FlatStyle = FlatStyle.Flat,
+                Font = new Font("Segoe UI Symbol", 9.5f, FontStyle.Regular),
+                BackColor = isPrimary ? _accentColor : _bgColor,
+                ForeColor = isPrimary ? Color.White : _fgColor,
+                Padding = new Padding(0),
+                Margin = new Padding(1, 2, 1, 2),
+                TextAlign = ContentAlignment.MiddleCenter,
+                Cursor = Cursors.Hand
+            };
+            btn.FlatAppearance.BorderColor = _borderColor;
+            btn.Click += onClick;
+            _toolTip.SetToolTip(btn, tooltip);
             return btn;
         }
 
@@ -484,7 +546,7 @@ namespace MusicBeePlugin
         {
             if (InvokeRequired)
             {
-                BeginInvoke((Action)(() => HandleTrackChanged()));
+                BeginInvoke((Action)HandleTrackChanged);
                 return;
             }
             HandleTrackChanged();
@@ -494,7 +556,7 @@ namespace MusicBeePlugin
         {
             if (InvokeRequired)
             {
-                BeginInvoke((Action)(() => HandleLyricsReady()));
+                BeginInvoke((Action)HandleLyricsReady);
                 return;
             }
             HandleLyricsReady();
@@ -504,7 +566,6 @@ namespace MusicBeePlugin
         {
             string newUrl = _mbApi.NowPlaying_GetFileUrl();
 
-            // If playback stopped / song ended with no next track, NEVER wipe the editor!
             if (string.IsNullOrEmpty(newUrl))
             {
                 if (!string.IsNullOrEmpty(_currentFileUrl))
@@ -514,18 +575,16 @@ namespace MusicBeePlugin
                 return;
             }
 
-            // Same track restarted or re-triggered: keep current editor state intact.
             if (string.Equals(newUrl, _currentFileUrl, StringComparison.OrdinalIgnoreCase))
             {
                 return;
             }
 
-            // Different track started while we have unsaved edits: preserve draft and keep editor on the edited track.
             if (_isDirty && !string.IsNullOrEmpty(_currentFileUrl))
             {
                 _drafts[_currentFileUrl] = _doc.Clone();
                 _chkLoopSelection.Checked = false;
-                SetStatus("Track ended/changed — unsaved edits preserved. Click 'Save Tag' or 'Reload' to switch to the now-playing track.");
+                SetStatus("Track ended/changed — unsaved edits preserved. Click 'Save' or '↻' to switch.");
                 return;
             }
 
@@ -534,8 +593,6 @@ namespace MusicBeePlugin
 
         private void HandleLyricsReady()
         {
-            // Only auto-populate when MusicBee finishes downloading lyrics if we're on the same track,
-            // haven't edited anything, and the editor is currently empty.
             string newUrl = _mbApi.NowPlaying_GetFileUrl();
             if (!_isDirty &&
                 _doc.Lines.Count == 0 &&
@@ -576,7 +633,6 @@ namespace MusicBeePlugin
                 string newUrl = _mbApi.NowPlaying_GetFileUrl();
                 if (string.IsNullOrEmpty(newUrl))
                 {
-                    // Do not wipe existing lyrics if playback simply stopped.
                     if (forceReload && string.IsNullOrEmpty(_currentFileUrl))
                     {
                         _currentTrackDisplay = "No track playing";
@@ -635,7 +691,7 @@ namespace MusicBeePlugin
             }
         }
 
-        private void RefreshGrid(int selectRow = -1)
+        private void RefreshGrid(int selectRow = -1, IList<int> selectRows = null)
         {
             _updatingGrid = true;
             try
@@ -645,14 +701,35 @@ namespace MusicBeePlugin
                 for (int i = 0; i < _doc.Lines.Count; i++)
                 {
                     var line = _doc.Lines[i];
-                    _grid.Rows.Add((i + 1).ToString(), line.FormattedTimestamp, line.Text);
+                    _grid.Rows.Add(
+                        (i + 1).ToString(),
+                        line.FormattedTimestamp,
+                        "«", "‹", "›", "»",
+                        line.Text);
                 }
 
-                if (selectRow >= 0 && selectRow < _grid.Rows.Count)
+                if (selectRows != null && selectRows.Count > 0)
+                {
+                    _grid.ClearSelection();
+                    int firstValid = -1;
+                    foreach (int r in selectRows)
+                    {
+                        if (r >= 0 && r < _grid.Rows.Count)
+                        {
+                            _grid.Rows[r].Selected = true;
+                            if (firstValid < 0) firstValid = r;
+                        }
+                    }
+                    if (firstValid >= 0)
+                    {
+                        _grid.CurrentCell = _grid.Rows[firstValid].Cells[ColTimeIdx];
+                    }
+                }
+                else if (selectRow >= 0 && selectRow < _grid.Rows.Count)
                 {
                     _grid.ClearSelection();
                     _grid.Rows[selectRow].Selected = true;
-                    _grid.CurrentCell = _grid.Rows[selectRow].Cells[1];
+                    _grid.CurrentCell = _grid.Rows[selectRow].Cells[ColTimeIdx];
                 }
 
                 if (firstDisplayed >= 0 && firstDisplayed < _grid.Rows.Count)
@@ -686,7 +763,7 @@ namespace MusicBeePlugin
             try
             {
                 var state = _mbApi.Player_GetPlayState();
-                _btnPlayPause.Text = state == Plugin.PlayState.Playing ? "Pause" : "Play";
+                _btnPlayPause.Text = state == Plugin.PlayState.Playing ? "⏸" : "▶";
 
                 if (!IsEditingNowPlayingTrack())
                 {
@@ -735,7 +812,6 @@ namespace MusicBeePlugin
                 }
                 else if (active >= 0 && active < _grid.Rows.Count && state == Plugin.PlayState.Playing)
                 {
-                    // Repaint active row so the time progress indicator sweeps smoothly.
                     _grid.InvalidateRow(active);
                 }
             }
@@ -748,7 +824,7 @@ namespace MusicBeePlugin
         private void Grid_CellPainting(object sender, DataGridViewCellPaintingEventArgs e)
         {
             if (e.RowIndex < 0 || e.RowIndex >= _doc.Lines.Count) return;
-            if (e.ColumnIndex != 1 && e.ColumnIndex != 2) return;
+            if (e.ColumnIndex != ColTimeIdx && e.ColumnIndex != ColTextIdx) return;
 
             var line = _doc.Lines[e.RowIndex];
             if (!line.TimestampMs.HasValue) return;
@@ -762,7 +838,6 @@ namespace MusicBeePlugin
 
             e.Handled = true;
 
-            // Base background
             Color baseBg = isSelected
                 ? e.CellStyle.SelectionBackColor
                 : (isActive ? _activeRowColor : e.CellStyle.BackColor);
@@ -772,7 +847,6 @@ namespace MusicBeePlugin
                 e.Graphics.FillRectangle(bgBrush, e.CellBounds);
             }
 
-            // Progress fill for active timed line
             if (isActive && progress > 0.0)
             {
                 int fillWidth = Math.Max(1, (int)Math.Round(e.CellBounds.Width * Math.Min(1.0, progress)));
@@ -786,7 +860,6 @@ namespace MusicBeePlugin
                     e.Graphics.FillRectangle(washBrush, fillRect);
                 }
 
-                // Crisp progress strip along the bottom edge of the active row
                 var barRect = new Rectangle(e.CellBounds.Left, e.CellBounds.Bottom - 3, fillWidth, 3);
                 using (var barBrush = new SolidBrush(_progressBarColor))
                 {
@@ -794,8 +867,7 @@ namespace MusicBeePlugin
                 }
             }
 
-            // Left status bar on the Time column for all timed lines (passed vs active vs upcoming)
-            if (e.ColumnIndex == 1)
+            if (e.ColumnIndex == ColTimeIdx)
             {
                 Color stripColor = isActive
                     ? _progressBarColor
@@ -806,7 +878,6 @@ namespace MusicBeePlugin
                     e.Graphics.FillRectangle(stripBrush, stripRect);
                 }
 
-                // Subtle bottom bar on already-passed timed lines in the Time column
                 if (!isActive && progress >= 1.0)
                 {
                     var passedRect = new Rectangle(e.CellBounds.Left + 3, e.CellBounds.Bottom - 2, Math.Max(0, e.CellBounds.Width - 3), 2);
@@ -817,8 +888,103 @@ namespace MusicBeePlugin
                 }
             }
 
-            // Paint cell border & text
             e.Paint(e.ClipBounds, DataGridViewPaintParts.Border | DataGridViewPaintParts.ContentForeground);
+        }
+
+        private void Grid_CellMouseDown(object sender, DataGridViewCellMouseEventArgs e)
+        {
+            _pendingMultiShiftSelection = null;
+            if (e.RowIndex < 0 || !IsShiftColumn(e.ColumnIndex)) return;
+
+            // Preserve multi-row selection if user clicks an inline shift button on one of the selected rows.
+            if (_grid.SelectedRows.Count > 1 && _grid.Rows[e.RowIndex].Selected)
+            {
+                _pendingMultiShiftSelection = GetSelectedRowIndices();
+            }
+        }
+
+        private void Grid_CellContentClick(object sender, DataGridViewCellEventArgs e)
+        {
+            if (e.RowIndex < 0 || e.RowIndex >= _doc.Lines.Count || !IsShiftColumn(e.ColumnIndex)) return;
+
+            int deltaMs = 0;
+            switch (e.ColumnIndex)
+            {
+                case ColShiftBackCoarseIdx: deltaMs = -250; break;
+                case ColShiftBackFineIdx: deltaMs = -50; break;
+                case ColShiftFwdFineIdx: deltaMs = 50; break;
+                case ColShiftFwdCoarseIdx: deltaMs = 250; break;
+            }
+
+            var targets = (_pendingMultiShiftSelection != null && _pendingMultiShiftSelection.Count > 1)
+                ? _pendingMultiShiftSelection
+                : GetSelectedRowIndices();
+            _pendingMultiShiftSelection = null;
+
+            if (targets.Count == 0 || !targets.Contains(e.RowIndex))
+            {
+                targets = new List<int> { e.RowIndex };
+            }
+
+            ShiftSpecificLines(targets, deltaMs);
+        }
+
+        private void ShiftSpecificLines(List<int> rowIndices, int deltaMs)
+        {
+            if (rowIndices == null || rowIndices.Count == 0) return;
+
+            _history.PushSnapshot(_doc);
+            int changed = 0;
+            foreach (int idx in rowIndices)
+            {
+                changed += _doc.ShiftTimestamps(idx, idx, deltaMs);
+            }
+
+            if (changed == 0)
+            {
+                _doc = _history.Undo(_doc);
+                SetStatus("No timed line(s) to shift.");
+                return;
+            }
+
+            MarkDirty();
+            _updatingGrid = true;
+            try
+            {
+                foreach (int idx in rowIndices)
+                {
+                    if (idx >= 0 && idx < _grid.Rows.Count)
+                    {
+                        _grid.Rows[idx].Cells[ColTimeIdx].Value = _doc.Lines[idx].FormattedTimestamp;
+                        _grid.InvalidateRow(idx);
+                    }
+                }
+
+                // Restore multi-selection so repeated clicks keep acting on the same selected lines.
+                if (rowIndices.Count > 1)
+                {
+                    _grid.ClearSelection();
+                    foreach (int idx in rowIndices)
+                    {
+                        if (idx >= 0 && idx < _grid.Rows.Count)
+                        {
+                            _grid.Rows[idx].Selected = true;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                _updatingGrid = false;
+            }
+
+            if (_chkLoopSelection.Checked)
+            {
+                UpdateLoopRangeFromSelection(seekToStart: false);
+            }
+
+            string sign = deltaMs >= 0 ? "+" : "";
+            SetStatus($"Shifted {changed} line(s) by {sign}{deltaMs}ms.");
         }
 
         private void SeekRelative(int deltaMs)
@@ -836,19 +1002,23 @@ namespace MusicBeePlugin
             _mbApi.Player_PlayPause();
         }
 
-        private void JumpToSelectedLine(int leadInMs)
+        private void JumpToLine(int row, int leadInMs)
         {
-            int row = GetPrimarySelectedRow();
             if (row < 0 || row >= _doc.Lines.Count) return;
             var ts = _doc.Lines[row].TimestampMs;
             if (!ts.HasValue)
             {
-                SetStatus("Selected line does not have a timestamp yet.");
+                SetStatus($"Line {row + 1} does not have a timestamp yet.");
                 return;
             }
             int target = Math.Max(0, ts.Value + leadInMs);
             _mbApi.Player_SetPosition(target);
             SetStatus($"Jumped to line {row + 1} ({LrcDocument.FormatClock(target)}).");
+        }
+
+        private void JumpToSelectedLine(int leadInMs)
+        {
+            JumpToLine(GetPrimarySelectedRow(), leadInMs);
         }
 
         private void UpdateLoopRangeFromSelection(bool seekToStart)
@@ -901,13 +1071,13 @@ namespace MusicBeePlugin
             MarkDirty();
 
             _updatingGrid = true;
-            _grid.Rows[row].Cells[1].Value = _doc.Lines[row].FormattedTimestamp;
+            _grid.Rows[row].Cells[ColTimeIdx].Value = _doc.Lines[row].FormattedTimestamp;
             _updatingGrid = false;
 
             int nextRow = advance && row + 1 < _doc.Lines.Count ? row + 1 : row;
             _grid.ClearSelection();
             _grid.Rows[nextRow].Selected = true;
-            _grid.CurrentCell = _grid.Rows[nextRow].Cells[1];
+            _grid.CurrentCell = _grid.Rows[nextRow].Cells[ColTimeIdx];
             _grid.InvalidateRow(row);
 
             if (_chkLoopSelection.Checked)
@@ -929,7 +1099,7 @@ namespace MusicBeePlugin
                 _doc.ClearTimestamp(i);
             }
             MarkDirty();
-            RefreshGrid(indices[0]);
+            RefreshGrid(selectRows: indices);
             SetStatus($"Cleared timestamps on {indices.Count} line(s).");
         }
 
@@ -953,7 +1123,7 @@ namespace MusicBeePlugin
             _history.PushSnapshot(_doc);
             int count = _doc.DistributeIntermediate(start, end, proportional);
             MarkDirty();
-            RefreshGrid(start);
+            RefreshGrid(selectRows: indices);
             SetStatus($"Distributed {count} intermediate line(s) ({(proportional ? "by length" : "evenly")}).");
         }
 
@@ -970,31 +1140,6 @@ namespace MusicBeePlugin
             MarkDirty();
             RefreshGrid(GetPrimarySelectedRow());
             SetStatus($"Interpolated {count} untimed line(s) across all gaps.");
-        }
-
-        private void ShiftLines(int deltaMs)
-        {
-            if (_doc.Lines.Count == 0) return;
-            int start, end;
-            if (_chkShiftAll.Checked)
-            {
-                start = 0;
-                end = _doc.Lines.Count - 1;
-            }
-            else
-            {
-                var indices = GetSelectedRowIndices();
-                if (indices.Count == 0) return;
-                start = indices[0];
-                end = indices[indices.Count - 1];
-            }
-
-            _history.PushSnapshot(_doc);
-            int count = _doc.ShiftTimestamps(start, end, deltaMs);
-            MarkDirty();
-            RefreshGrid(start);
-            string sign = deltaMs >= 0 ? "+" : "";
-            SetStatus($"Shifted {count} line(s) by {sign}{deltaMs}ms.");
         }
 
         private void InsertLineBelow()
@@ -1113,7 +1258,7 @@ namespace MusicBeePlugin
             if (_updatingGrid || e.RowIndex < 0 || e.RowIndex >= _doc.Lines.Count) return;
 
             string rawVal = Convert.ToString(_grid.Rows[e.RowIndex].Cells[e.ColumnIndex].Value) ?? string.Empty;
-            if (e.ColumnIndex == 1)
+            if (e.ColumnIndex == ColTimeIdx)
             {
                 _history.PushSnapshot(_doc);
                 if (string.IsNullOrWhiteSpace(rawVal))
@@ -1127,19 +1272,18 @@ namespace MusicBeePlugin
                     if (parsed.HasValue)
                     {
                         _doc.Lines[e.RowIndex].TimestampMs = parsed.Value;
-                        _grid.Rows[e.RowIndex].Cells[1].Value = _doc.Lines[e.RowIndex].FormattedTimestamp;
+                        _grid.Rows[e.RowIndex].Cells[ColTimeIdx].Value = _doc.Lines[e.RowIndex].FormattedTimestamp;
                         MarkDirty();
                     }
                     else
                     {
-                        // Revert invalid timestamp input
-                        _grid.Rows[e.RowIndex].Cells[1].Value = _doc.Lines[e.RowIndex].FormattedTimestamp;
+                        _grid.Rows[e.RowIndex].Cells[ColTimeIdx].Value = _doc.Lines[e.RowIndex].FormattedTimestamp;
                         SetStatus("Invalid timestamp format. Use mm:ss.xx (e.g., 01:23.45).");
                     }
                 }
                 _grid.InvalidateRow(e.RowIndex);
             }
-            else if (e.ColumnIndex == 2)
+            else if (e.ColumnIndex == ColTextIdx)
             {
                 _history.PushSnapshot(_doc);
                 _doc.Lines[e.RowIndex].Text = rawVal;
@@ -1150,10 +1294,8 @@ namespace MusicBeePlugin
         private void Grid_CellDoubleClick(object sender, DataGridViewCellEventArgs e)
         {
             if (e.RowIndex < 0 || e.RowIndex >= _doc.Lines.Count) return;
-            if (e.ColumnIndex == 0 || e.ColumnIndex == 1)
-            {
-                JumpToSelectedLine(0);
-            }
+            if (IsShiftColumn(e.ColumnIndex)) return;
+            JumpToLine(e.RowIndex, 0);
         }
 
         private void Grid_KeyDown(object sender, KeyEventArgs e)
