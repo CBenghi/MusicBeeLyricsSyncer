@@ -1175,16 +1175,38 @@ namespace MusicBeePlugin
         private void JumpToLine(int row, int leadInMs)
         {
             if (row < 0 || row >= _doc.Lines.Count) return;
+
+            var state = _mbApi.Player_GetPlayState();
+            bool sameTrack = IsEditingNowPlayingTrack();
             var ts = _doc.Lines[row].TimestampMs;
+
             if (!ts.HasValue)
             {
-                SetStatus($"Line {row + 1} does not have a timestamp yet.");
+                if (!sameTrack && !string.IsNullOrEmpty(_currentFileUrl))
+                {
+                    _mbApi.NowPlayingList_PlayNow(_currentFileUrl);
+                    SetStatus($"Line {row + 1} has no timestamp yet — started playing track.");
+                }
+                else if (state != Plugin.PlayState.Playing)
+                {
+                    if ((state == Plugin.PlayState.Stopped || state == Plugin.PlayState.Undefined) && !string.IsNullOrEmpty(_currentFileUrl))
+                    {
+                        _mbApi.NowPlayingList_PlayNow(_currentFileUrl);
+                    }
+                    else
+                    {
+                        _mbApi.Player_PlayPause();
+                    }
+                    SetStatus($"Line {row + 1} has no timestamp yet — started playback.");
+                }
+                else
+                {
+                    SetStatus($"Line {row + 1} does not have a timestamp yet.");
+                }
                 return;
             }
 
             int target = Math.Max(0, ts.Value + leadInMs);
-            var state = _mbApi.Player_GetPlayState();
-            bool sameTrack = IsEditingNowPlayingTrack();
 
             if (!sameTrack && !string.IsNullOrEmpty(_currentFileUrl))
             {
