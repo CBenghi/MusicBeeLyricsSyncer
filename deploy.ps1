@@ -26,7 +26,8 @@ try {
 }
 
 $workerSrc = "$root\worker\bin\Release\net10.0-windows"
-$workerDst = Join-Path $destDir "LyricsSyncerWorker"
+# Deploy worker to a non-MSIX-virtualized physical path so Store MusicBee can launch the .NET apphost cleanly.
+$workerDst = Join-Path $env:USERPROFILE "AppData\Local\MusicBeeLyricsSyncer\worker"
 New-Item -ItemType Directory -Force -Path $workerDst | Out-Null
 Copy-Item "$workerSrc\*" $workerDst -Recurse -Force
 Write-Host "Deployed Whisper worker to $workerDst"

@@ -2307,8 +2307,15 @@ namespace MusicBeePlugin
         private static string FindWhisperWorkerExe()
         {
             string dllDir = Path.GetDirectoryName(typeof(LyricsSyncerPanel).Assembly.Location) ?? string.Empty;
+            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) ?? string.Empty;
+            string realLocalWorker = !string.IsNullOrEmpty(userProfile)
+                ? Path.Combine(userProfile, "AppData", "Local", "MusicBeeLyricsSyncer", "worker", "LyricsSyncer.WhisperWorker.exe")
+                : string.Empty;
+
+            // Prefer non-MSIX-virtualized physical paths first so .NET apphost resolves its executable path cleanly under Store MusicBee.
             string[] candidates =
             {
+                realLocalWorker,
                 Path.Combine(dllDir, "LyricsSyncerWorker", "LyricsSyncer.WhisperWorker.exe"),
                 Path.Combine(dllDir, "LyricsSyncer.WhisperWorker.exe"),
                 Path.GetFullPath(Path.Combine(dllDir, "..", "..", "..", "worker", "bin", "Release", "net10.0-windows", "LyricsSyncer.WhisperWorker.exe"))
@@ -2316,7 +2323,7 @@ namespace MusicBeePlugin
 
             foreach (var c in candidates)
             {
-                if (File.Exists(c)) return c;
+                if (!string.IsNullOrEmpty(c) && File.Exists(c)) return c;
             }
             return null;
         }
