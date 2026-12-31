@@ -206,7 +206,7 @@ namespace MusicBeePlugin
                 }
 
                 // Backtrack to collect confident word matches per line
-                var lineMatches = new Dictionary<int, List<Tuple<int, int, int, string>>>(); // lineIdx -> (wordIdx, startMs, len, heardWord)
+                var lineMatches = new Dictionary<int, List<Tuple<int, TimedWord, int>>>(); // lineIdx -> (wordIdx, TimedWord, lyricWordLen)
                 int ci = m, cj = n;
                 while (ci > 0 && cj > 0)
                 {
@@ -220,10 +220,10 @@ namespace MusicBeePlugin
                             int li = lyricTokens[ci - 1].LineIndex;
                             if (!lineMatches.TryGetValue(li, out var list))
                             {
-                                list = new List<Tuple<int, int, int, string>>();
+                                list = new List<Tuple<int, TimedWord, int>>();
                                 lineMatches[li] = list;
                             }
-                            list.Add(Tuple.Create(lyricTokens[ci - 1].WordIndexInLine, GetEffectiveWordStartMs(rec[cj - 1]), lw.Length, rec[cj - 1].Word));
+                            list.Add(Tuple.Create(lyricTokens[ci - 1].WordIndexInLine, rec[cj - 1], lw.Length));
                         }
                         ci--;
                         cj--;
@@ -241,27 +241,9 @@ namespace MusicBeePlugin
 
                     matches.Sort((a, b) => a.Item1.CompareTo(b.Item1));
 
-                    var impliedStarts = new List<int>(matches.Count);
-                    foreach (var mItem in matches)
-                    {
-                        impliedStarts.Add(Math.Max(minMs, mItem.Item2 - mItem.Item1 * 270));
-                    }
-
-                    var sortedStarts = new List<int>(impliedStarts);
-                    sortedStarts.Sort();
-                    int medianStart = sortedStarts[sortedStarts.Count / 2];
-
-                    int chosenStart = medianStart;
-                    for (int k = 0; k < matches.Count; k++)
-                    {
-                        if (Math.Abs(impliedStarts[k] - medianStart) <= 2500)
-                        {
-                            chosenStart = impliedStarts[k];
-                            break;
-                        }
-                    }
-
                     int totalWords = lineWordCounts.TryGetValue(kv.Key, out int wc) && wc > 0 ? wc : matches.Count;
+                    int chosenStart = EstimateLineStartFromMatches(matches, totalWords, minMs);
+
                     float conf = Math.Max(0.35f, Math.Min(1.0f, (float)matches.Count / totalWords));
                     var matchedIdxSet = new HashSet<int>();
                     var snippet = new StringBuilder();
@@ -271,7 +253,7 @@ namespace MusicBeePlugin
                         if (k < 5)
                         {
                             if (k > 0) snippet.Append(' ');
-                            snippet.Append(matches[k].Item4);
+                            snippet.Append(matches[k].Item2.Word);
                         }
                     }
                     if (matches.Count > 5) snippet.Append("...");
@@ -413,6 +395,84 @@ namespace MusicBeePlugin
                 if (!string.IsNullOrEmpty(norm)) words.Add(norm);
             }
             return words;
+        }
+
+        /// <summary>
+        /// Estimates the true start of a matched lyric line while compensating for whisper.cpp's
+        /// tendency to stretch preceding silence/instrumental intros across the opening words of a segment.
+        /// </summary>
+        private static int EstimateLineStartFromMatches(
+            List<Tuple<int, TimedWord, int>> matches,
+            int totalWordsInLine,
+            int minMs)
+        {
+            const int avgWordMs = 340;
+
+            // Partition matched words into tight (normal vocal duration) vs pause-stretched words
+            var tightImplied = new List<int>();
+            var allImplied = new List<int>(matches.Count);
+
+            for (int k = 0; k < matches.Count; k++)
+            {
+                var mItem = matches[k];
+                int wordIdx = mItem.Item1;
+                TimedWord w = mItem.Item2;
+                int dur = w.EndMs - w.StartMs;
+                int maxTightDur = Math.Min(950, 260 + w.Word.Length * 85);
+
+                // A word that starts immediately after the previous matched word has no leading silence
+                // (any long duration is a held vocal note, not pause-stretching).
+                bool immediatelyFollowsPrev = k > 0 && (w.StartMs - matches[k - 1].Item2.EndMs) < 400;
+                int effStart = immediatelyFollowsPrev ? w.StartMs : GetEffectiveWordStartMs(w);
+                int implied = Math.Max(minMs, effStart - wordIdx * avgWordMs);
+                allImplied.Add(implied);
+
+                if (dur <= maxTightDur)
+                {
+                    tightImplied.Add(Math.Max(minMs, w.StartMs - wordIdx * avgWordMs));
+                }
+            }
+
+            // Check if the entire matched line was stretched across an instrumental intro/pause
+            // (e.g., 11 words spread evenly over 17 seconds -> average word duration > 900ms).
+            int firstRawStart = matches[0].Item2.StartMs;
+            int lastRawEnd = matches[matches.Count - 1].Item2.EndMs;
+            int lastWordIdx = matches[matches.Count - 1].Item1;
+            int coveredWords = Math.Max(1, lastWordIdx - matches[0].Item1 + 1);
+            int spanMs = lastRawEnd - firstRawStart;
+
+            if (tightImplied.Count >= 2)
+            {
+                // Prefer tight (non-stretched) words — take median so a single mis-timed word cannot pull the line
+                tightImplied.Sort();
+                int tightMedian = tightImplied[tightImplied.Count / 2];
+
+                // If word 0 itself is tight and consistent with the rest of the line, trust its exact StartMs
+                var firstMatch = matches[0];
+                int firstDur = firstMatch.Item2.EndMs - firstMatch.Item2.StartMs;
+                int firstMaxTight = Math.Min(950, 260 + firstMatch.Item2.Word.Length * 85);
+                if (firstMatch.Item1 == 0 && firstDur <= firstMaxTight && Math.Abs(firstRawStart - tightMedian) <= 1200)
+                {
+                    return Math.Max(minMs, firstRawStart);
+                }
+
+                return tightMedian;
+            }
+
+            if (coveredWords >= 3 && spanMs > coveredWords * 950)
+            {
+                // Entire line was stretched across a long intro/pause: anchor backward from the line's EndMs
+                int expectedMs = Math.Max(1200, (lastWordIdx + 1) * avgWordMs);
+                return Math.Max(minMs, lastRawEnd - expectedMs);
+            }
+
+            if (tightImplied.Count == 1)
+            {
+                return tightImplied[0];
+            }
+
+            allImplied.Sort();
+            return allImplied[allImplied.Count / 2];
         }
 
         /// <summary>

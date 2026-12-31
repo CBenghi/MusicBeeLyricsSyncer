@@ -420,6 +420,26 @@ namespace LrcSyncTests
             WordToLineAligner.Align(pauseDoc, pauseWords, 40000);
             if (pauseDoc.Lines[1].TimestampMs < 31000 || pauseDoc.Lines[1].TimestampMs > 32200)
                 throw new Exception($"Expected leading pause to be trimmed (~31415ms), got {pauseDoc.Lines[1].TimestampMs}");
+
+            // Verify intro-stretched full line (e.g. Whisper stretching 11 words across a 14s piano intro 6400..23700)
+            var introDoc = LrcDocument.Parse("Well I hope that I don't fall in love with you");
+            var introWords = new[]
+            {
+                new TimedWord("well", 6400, 8000),
+                new TimedWord("i", 8000, 9600),
+                new TimedWord("hope", 9600, 11200),
+                new TimedWord("that", 11200, 12800),
+                new TimedWord("i", 12800, 14400),
+                new TimedWord("dont", 14400, 16000),
+                new TimedWord("fall", 16000, 17600),
+                new TimedWord("in", 17600, 19200),
+                new TimedWord("love", 19200, 20800),
+                new TimedWord("with", 20800, 22200),
+                new TimedWord("you", 22200, 23700)
+            };
+            WordToLineAligner.Align(introDoc, introWords, 60000);
+            if (introDoc.Lines[0].TimestampMs < 19000 || introDoc.Lines[0].TimestampMs > 21000)
+                throw new Exception($"Expected intro-stretched line anchored near ~20000ms, got {introDoc.Lines[0].TimestampMs}");
         }
 
         private static void TestUndoRedo()
