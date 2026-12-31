@@ -917,11 +917,15 @@ namespace MusicBeePlugin
                 for (int i = 0; i < _doc.Lines.Count; i++)
                 {
                     var line = _doc.Lines[i];
-                    _grid.Rows.Add(
+                    int rowIdx = _grid.Rows.Add(
                         (i + 1).ToString(),
                         line.FormattedTimestamp,
                         "«", "‹", "›", "»",
                         line.Text);
+                    if (!string.IsNullOrEmpty(line.AutoNote))
+                    {
+                        _grid.Rows[rowIdx].Cells[ColTimeIdx].ToolTipText = line.AutoNote;
+                    }
                 }
 
                 if (selectRows != null && selectRows.Count > 0)
@@ -1265,19 +1269,31 @@ namespace MusicBeePlugin
 
             if (e.ColumnIndex == ColTimeIdx)
             {
+                bool isLowConfAuto = line.IsAutoTimed && line.AutoConfidence < 0.25f;
                 Color stripColor = line.IsAutoTimed
-                    ? _autoTimedColor
+                    ? (isLowConfAuto ? BlendColor(_autoTimedColor, _bgColor, 0.45) : _autoTimedColor)
                     : (isActive ? _progressBarColor : (progress >= 1.0 ? _timedPassedColor : _timedUpcomingColor));
-                var stripRect = new Rectangle(e.CellBounds.Left, e.CellBounds.Top + 1, 3, Math.Max(1, e.CellBounds.Height - 2));
-                using (var stripBrush = new SolidBrush(stripColor))
+
+                if (isLowConfAuto)
                 {
-                    e.Graphics.FillRectangle(stripBrush, stripRect);
+                    using (var dashPen = new Pen(stripColor, 2f) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dot })
+                    {
+                        e.Graphics.DrawLine(dashPen, e.CellBounds.Left + 1, e.CellBounds.Top + 1, e.CellBounds.Left + 1, e.CellBounds.Bottom - 2);
+                    }
+                }
+                else
+                {
+                    var stripRect = new Rectangle(e.CellBounds.Left, e.CellBounds.Top + 1, 3, Math.Max(1, e.CellBounds.Height - 2));
+                    using (var stripBrush = new SolidBrush(stripColor))
+                    {
+                        e.Graphics.FillRectangle(stripBrush, stripRect);
+                    }
                 }
 
                 if (!isActive && progress >= 1.0)
                 {
                     var passedRect = new Rectangle(e.CellBounds.Left + 3, e.CellBounds.Bottom - 2, Math.Max(0, e.CellBounds.Width - 3), 2);
-                    using (var passedBrush = new SolidBrush(line.IsAutoTimed ? _autoTimedColor : _timedPassedColor))
+                    using (var passedBrush = new SolidBrush(line.IsAutoTimed ? stripColor : _timedPassedColor))
                     {
                         e.Graphics.FillRectangle(passedBrush, passedRect);
                     }
@@ -1287,13 +1303,17 @@ namespace MusicBeePlugin
             if (e.ColumnIndex == ColTimeIdx && line.IsAutoTimed)
             {
                 e.Paint(e.ClipBounds, DataGridViewPaintParts.Border);
+                bool isLowConfAuto = line.AutoConfidence < 0.25f;
                 Color autoTextColor = isSelected
-                    ? Color.FromArgb(230, Color.White)
-                    : _autoTimedColor;
+                    ? Color.FromArgb(isLowConfAuto ? 185 : 235, Color.White)
+                    : (isLowConfAuto ? BlendColor(_autoTimedColor, _bgColor, 0.40) : _autoTimedColor);
+                string displayTime = isLowConfAuto
+                    ? "~" + line.FormattedTimestamp.Trim('[', ']')
+                    : line.FormattedTimestamp;
                 var textRect = new Rectangle(e.CellBounds.Left + 5, e.CellBounds.Top, Math.Max(1, e.CellBounds.Width - 6), e.CellBounds.Height);
                 TextRenderer.DrawText(
                     e.Graphics,
-                    line.FormattedTimestamp,
+                    displayTime,
                     _autoTimeFont,
                     textRect,
                     autoTextColor,
@@ -1963,7 +1983,11 @@ namespace MusicBeePlugin
                     _mbApi.MB_RefreshPanels();
                     foreach (var line in _doc.Lines)
                     {
-                        line.IsAutoTimed = false;
+                        line.ConfirmTiming();
+                    }
+                    for (int i = 0; i < _grid.Rows.Count; i++)
+                    {
+                        _grid.Rows[i].Cells[ColTimeIdx].ToolTipText = string.Empty;
                     }
                     _isDirty = false;
                     _drafts.Remove(_currentFileUrl);
@@ -2615,8 +2639,8 @@ namespace MusicBeePlugin
             }
 
             int effectiveDur = dur > 2000 ? dur : words[words.Count - 1].EndMs + 3000;
-            int synced = WordToLineAligner.Align(_doc, words, effectiveDur);
-            if (synced == 0)
+            var res = WordToLineAligner.AlignWithDetails(_doc, words, effectiveDur);
+            if (res.TotalSynced == 0)
             {
                 _doc = _history.Undo(_doc);
                 SetStatus("Whisper AI sync did not update any lines.");
@@ -2626,7 +2650,7 @@ namespace MusicBeePlugin
             MarkDirty();
             RefreshGrid(0);
             string cacheTag = fromCache ? " (instant from cache)" : "";
-            SetStatus($"Whisper AI synced {synced} line(s) from {words.Count} words{cacheTag}. Ctrl+Z to undo.");
+            SetStatus($"Whisper AI synced {res.TotalSynced} line(s) ({res.MatchedLines} matched, {res.InterpolatedLines} interpolated){cacheTag}. Hover Time for details.");
         }
 
         private string BuildUntimedRangesArg(int durMs, out long totalUntimedMs)

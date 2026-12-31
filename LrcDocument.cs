@@ -12,17 +12,28 @@ namespace MusicBeePlugin
         public int? TimestampMs { get; set; }
         public string Text { get; set; }
         public bool IsAutoTimed { get; set; }
+        public float AutoConfidence { get; set; }
+        public string AutoNote { get; set; }
 
-        public LrcLine(int? timestampMs, string text, bool isAutoTimed = false)
+        public LrcLine(int? timestampMs, string text, bool isAutoTimed = false, float autoConfidence = 0f, string autoNote = null)
         {
             TimestampMs = timestampMs;
             Text = text ?? string.Empty;
             IsAutoTimed = isAutoTimed;
+            AutoConfidence = autoConfidence;
+            AutoNote = autoNote;
         }
 
         public LrcLine Clone()
         {
-            return new LrcLine(TimestampMs, Text, IsAutoTimed);
+            return new LrcLine(TimestampMs, Text, IsAutoTimed, AutoConfidence, AutoNote);
+        }
+
+        public void ConfirmTiming()
+        {
+            IsAutoTimed = false;
+            AutoConfidence = 0f;
+            AutoNote = null;
         }
 
         public string FormattedTimestamp => TimestampMs.HasValue
@@ -206,14 +217,14 @@ namespace MusicBeePlugin
         {
             if (index < 0 || index >= Lines.Count) return;
             Lines[index].TimestampMs = Math.Max(0, currentMs + reactionOffsetMs);
-            Lines[index].IsAutoTimed = false;
+            Lines[index].ConfirmTiming();
         }
 
         public void ClearTimestamp(int index)
         {
             if (index < 0 || index >= Lines.Count) return;
             Lines[index].TimestampMs = null;
-            Lines[index].IsAutoTimed = false;
+            Lines[index].ConfirmTiming();
         }
 
         public int ShiftTimestamps(int startIndex, int endIndex, int deltaMs)
@@ -228,7 +239,7 @@ namespace MusicBeePlugin
                 if (Lines[i].TimestampMs.HasValue)
                 {
                     Lines[i].TimestampMs = Math.Max(0, Lines[i].TimestampMs.Value + deltaMs);
-                    Lines[i].IsAutoTimed = false;
+                    Lines[i].ConfirmTiming();
                     changed++;
                 }
             }

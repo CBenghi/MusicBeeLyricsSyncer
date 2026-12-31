@@ -18,6 +18,13 @@ namespace MusicBeePlugin
         }
     }
 
+    public sealed class WordAlignResult
+    {
+        public int TotalSynced => MatchedLines + InterpolatedLines;
+        public int MatchedLines { get; set; }
+        public int InterpolatedLines { get; set; }
+    }
+
     /// <summary>
     /// Aligns Whisper-recognized timed words to known lyric lines using fuzzy global
     /// sequence alignment (Needleman-Wunsch with Levenshtein word similarity), respecting
@@ -33,10 +40,23 @@ namespace MusicBeePlugin
             public int TotalWordsInLine;
         }
 
+        private sealed class MatchedLineInfo
+        {
+            public int StartMs;
+            public float Confidence;
+            public string Note;
+        }
+
         public static int Align(LrcDocument doc, IList<TimedWord> recognizedWords, int durationMs)
         {
+            return AlignWithDetails(doc, recognizedWords, durationMs).TotalSynced;
+        }
+
+        public static WordAlignResult AlignWithDetails(LrcDocument doc, IList<TimedWord> recognizedWords, int durationMs)
+        {
+            var result = new WordAlignResult();
             if (doc == null || doc.Lines.Count == 0 || recognizedWords == null || recognizedWords.Count == 0)
-                return 0;
+                return result;
 
             // Normalize recognized words
             var rec = new List<TimedWord>(recognizedWords.Count);
@@ -46,7 +66,7 @@ namespace MusicBeePlugin
                 if (!string.IsNullOrEmpty(nw))
                     rec.Add(new TimedWord(nw, w.StartMs, w.EndMs));
             }
-            if (rec.Count == 0) return 0;
+            if (rec.Count == 0) return result;
 
             // Identify manually confirmed anchors; clear previous auto-timed estimates
             var anchors = new List<int>();
@@ -59,14 +79,13 @@ namespace MusicBeePlugin
                 else if (doc.Lines[i].IsAutoTimed)
                 {
                     doc.Lines[i].TimestampMs = null;
-                    doc.Lines[i].IsAutoTimed = false;
+                    doc.Lines[i].ConfirmTiming();
                 }
             }
 
-            int totalSynced = 0;
             if (anchors.Count == 0)
             {
-                totalSynced += AlignSpan(doc, 0, doc.Lines.Count - 1, 0, durationMs, rec);
+                AlignSpan(doc, 0, doc.Lines.Count - 1, 0, durationMs, rec, result);
             }
             else
             {
@@ -74,7 +93,7 @@ namespace MusicBeePlugin
                 if (first > 0)
                 {
                     int endMs = doc.Lines[first].TimestampMs.Value;
-                    totalSynced += AlignSpan(doc, 0, first - 1, 0, endMs, FilterWords(rec, 0, endMs));
+                    AlignSpan(doc, 0, first - 1, 0, endMs, FilterWords(rec, 0, endMs), result);
                 }
 
                 for (int a = 0; a < anchors.Count - 1; a++)
@@ -85,7 +104,7 @@ namespace MusicBeePlugin
                     {
                         int startMs = doc.Lines[startIdx].TimestampMs.Value;
                         int endMs = doc.Lines[endIdx].TimestampMs.Value;
-                        totalSynced += AlignSpan(doc, startIdx + 1, endIdx - 1, startMs, endMs, FilterWords(rec, startMs, endMs));
+                        AlignSpan(doc, startIdx + 1, endIdx - 1, startMs, endMs, FilterWords(rec, startMs, endMs), result);
                     }
                 }
 
@@ -93,11 +112,11 @@ namespace MusicBeePlugin
                 if (last < doc.Lines.Count - 1)
                 {
                     int startMs = doc.Lines[last].TimestampMs.Value;
-                    totalSynced += AlignSpan(doc, last + 1, doc.Lines.Count - 1, startMs, durationMs, FilterWords(rec, startMs, durationMs));
+                    AlignSpan(doc, last + 1, doc.Lines.Count - 1, startMs, durationMs, FilterWords(rec, startMs, durationMs), result);
                 }
             }
 
-            return totalSynced;
+            return result;
         }
 
         private static List<TimedWord> FilterWords(List<TimedWord> all, int minMs, int maxMs)
@@ -111,20 +130,23 @@ namespace MusicBeePlugin
             return list;
         }
 
-        private static int AlignSpan(
+        private static void AlignSpan(
             LrcDocument doc,
             int fromLine,
             int toLine,
             int minMs,
             int maxMs,
-            List<TimedWord> rec)
+            List<TimedWord> rec,
+            WordAlignResult result)
         {
-            if (toLine < fromLine) return 0;
+            if (toLine < fromLine) return;
 
             var lyricTokens = new List<LyricToken>();
+            var lineWordCounts = new Dictionary<int, int>();
             for (int lineIdx = fromLine; lineIdx <= toLine; lineIdx++)
             {
                 var words = TokenizeLine(doc.Lines[lineIdx].Text);
+                lineWordCounts[lineIdx] = words.Count;
                 for (int w = 0; w < words.Count; w++)
                 {
                     lyricTokens.Add(new LyricToken
@@ -140,15 +162,13 @@ namespace MusicBeePlugin
             int m = lyricTokens.Count;
             int n = rec.Count;
 
-            var matchedLineMs = new Dictionary<int, int>();
+            var matchedLineInfo = new Dictionary<int, MatchedLineInfo>();
 
             if (m > 0 && n > 0)
             {
-                // Global fuzzy sequence alignment (Needleman-Wunsch)
-                // Scoring: exact match = +3.0, fuzzy match >= 0.6 = +3.0*sim - 0.5, mismatch = -1.2, gap = -0.7
                 const float gapPenalty = -0.7f;
                 var dp = new float[m + 1, n + 1];
-                var trace = new byte[m + 1, n + 1]; // 1=diag, 2=up (skip lyric), 3=left (skip rec)
+                var trace = new byte[m + 1, n + 1];
 
                 for (int i = 1; i <= m; i++) { dp[i, 0] = i * gapPenalty; trace[i, 0] = 2; }
                 for (int j = 1; j <= n; j++) { dp[0, j] = j * gapPenalty; trace[0, j] = 3; }
@@ -185,7 +205,7 @@ namespace MusicBeePlugin
                 }
 
                 // Backtrack to collect confident word matches per line
-                var lineMatches = new Dictionary<int, List<Tuple<int, int, int>>>(); // lineIdx -> (wordIdxInLine, startMs, wordLen)
+                var lineMatches = new Dictionary<int, List<Tuple<int, int, int, string>>>(); // lineIdx -> (wordIdx, startMs, len, heardWord)
                 int ci = m, cj = n;
                 while (ci > 0 && cj > 0)
                 {
@@ -199,10 +219,10 @@ namespace MusicBeePlugin
                             int li = lyricTokens[ci - 1].LineIndex;
                             if (!lineMatches.TryGetValue(li, out var list))
                             {
-                                list = new List<Tuple<int, int, int>>();
+                                list = new List<Tuple<int, int, int, string>>();
                                 lineMatches[li] = list;
                             }
-                            list.Add(Tuple.Create(lyricTokens[ci - 1].WordIndexInLine, rec[cj - 1].StartMs, lw.Length));
+                            list.Add(Tuple.Create(lyricTokens[ci - 1].WordIndexInLine, rec[cj - 1].StartMs, lw.Length, rec[cj - 1].Word));
                         }
                         ci--;
                         cj--;
@@ -211,17 +231,15 @@ namespace MusicBeePlugin
                     else cj--;
                 }
 
-                // Estimate each matched line's start timestamp robustly (filtering single-stopword outliers)
+                // Estimate each matched line's start timestamp & confidence note
                 foreach (var kv in lineMatches)
                 {
                     var matches = kv.Value;
-                    // Ignore lines that only matched a single 1-2 char stopword (high false-positive rate)
                     if (matches.Count == 1 && matches[0].Item3 <= 2)
                         continue;
 
                     matches.Sort((a, b) => a.Item1.CompareTo(b.Item1));
 
-                    // Compute each matched word's implied line start time
                     var impliedStarts = new List<int>(matches.Count);
                     foreach (var mItem in matches)
                     {
@@ -232,7 +250,6 @@ namespace MusicBeePlugin
                     sortedStarts.Sort();
                     int medianStart = sortedStarts[sortedStarts.Count / 2];
 
-                    // Pick the earliest matched word whose implied start agrees with the line median (within +/-2.5s)
                     int chosenStart = medianStart;
                     for (int k = 0; k < matches.Count; k++)
                     {
@@ -243,23 +260,40 @@ namespace MusicBeePlugin
                         }
                     }
 
-                    matchedLineMs[kv.Key] = chosenStart;
+                    int totalWords = lineWordCounts.TryGetValue(kv.Key, out int wc) && wc > 0 ? wc : matches.Count;
+                    float conf = Math.Max(0.35f, Math.Min(1.0f, (float)matches.Count / totalWords));
+                    var snippet = new StringBuilder();
+                    for (int k = 0; k < matches.Count && k < 5; k++)
+                    {
+                        if (k > 0) snippet.Append(' ');
+                        snippet.Append(matches[k].Item4);
+                    }
+                    if (matches.Count > 5) snippet.Append("...");
+
+                    matchedLineInfo[kv.Key] = new MatchedLineInfo
+                    {
+                        StartMs = chosenStart,
+                        Confidence = conf,
+                        Note = $"AI matched {matches.Count}/{totalWords} word(s): \"{snippet}\""
+                    };
                 }
             }
 
             // Assign matched timestamps (enforcing monotonicity)
-            int synced = 0;
             int prevMs = minMs;
             for (int i = fromLine; i <= toLine; i++)
             {
-                if (matchedLineMs.TryGetValue(i, out int ts))
+                if (matchedLineInfo.TryGetValue(i, out var info))
                 {
+                    int ts = info.StartMs;
                     if (ts < prevMs) ts = prevMs;
                     if (maxMs > 0 && ts > maxMs) ts = maxMs;
                     doc.Lines[i].TimestampMs = ts;
                     doc.Lines[i].IsAutoTimed = true;
+                    doc.Lines[i].AutoConfidence = info.Confidence;
+                    doc.Lines[i].AutoNote = info.Note;
                     prevMs = ts;
-                    synced++;
+                    result.MatchedLines++;
                 }
             }
 
@@ -277,14 +311,20 @@ namespace MusicBeePlugin
                 while (spanEnd + 1 <= toLine && !doc.Lines[spanEnd + 1].TimestampMs.HasValue)
                     spanEnd++;
 
-                int leftMs = (spanStart > 0 && doc.Lines[spanStart - 1].TimestampMs.HasValue)
-                    ? doc.Lines[spanStart - 1].TimestampMs.Value + 1800
+                int leftIdx = spanStart - 1;
+                int rightIdx = spanEnd + 1;
+                int leftMs = (leftIdx >= 0 && doc.Lines[leftIdx].TimestampMs.HasValue)
+                    ? doc.Lines[leftIdx].TimestampMs.Value + 1800
                     : minMs;
-                int rightMs = (spanEnd + 1 < doc.Lines.Count && doc.Lines[spanEnd + 1].TimestampMs.HasValue)
-                    ? doc.Lines[spanEnd + 1].TimestampMs.Value
+                int rightMs = (rightIdx < doc.Lines.Count && doc.Lines[rightIdx].TimestampMs.HasValue)
+                    ? doc.Lines[rightIdx].TimestampMs.Value
                     : (maxMs > leftMs ? maxMs : leftMs + (spanEnd - spanStart + 1) * 3000);
 
                 if (rightMs <= leftMs) rightMs = leftMs + (spanEnd - spanStart + 1) * 500;
+
+                string spanDesc = (leftIdx >= 0 && rightIdx < doc.Lines.Count)
+                    ? $"Interpolated between lines {leftIdx + 1} and {rightIdx + 1} (no direct AI word match)"
+                    : "Interpolated (no direct AI word match)";
 
                 int count = spanEnd - spanStart + 1;
                 for (int k = 0; k < count; k++)
@@ -293,13 +333,13 @@ namespace MusicBeePlugin
                     int interpMs = leftMs + (int)Math.Round((rightMs - leftMs) * frac);
                     doc.Lines[spanStart + k].TimestampMs = Math.Max(0, interpMs);
                     doc.Lines[spanStart + k].IsAutoTimed = true;
-                    synced++;
+                    doc.Lines[spanStart + k].AutoConfidence = 0f;
+                    doc.Lines[spanStart + k].AutoNote = spanDesc;
+                    result.InterpolatedLines++;
                 }
 
                 spanStart = spanEnd + 1;
             }
-
-            return synced;
         }
 
         private static List<string> TokenizeLine(string line)

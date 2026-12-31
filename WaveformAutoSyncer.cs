@@ -366,6 +366,8 @@ namespace MusicBeePlugin
 
                     doc.Lines[lineIdx].TimestampMs = snappedMs;
                     doc.Lines[lineIdx].IsAutoTimed = true;
+                    doc.Lines[lineIdx].AutoConfidence = 0.2f;
+                    doc.Lines[lineIdx].AutoNote = "Waveform auto-sync estimate";
                     prevAssignedMs = snappedMs;
                     synced++;
                 }
