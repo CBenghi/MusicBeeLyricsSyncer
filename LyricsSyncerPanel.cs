@@ -82,6 +82,7 @@ namespace MusicBeePlugin
         private readonly Font _editGridFont = new Font("Segoe UI", 9.5f);
         private readonly Font _displayGridFont = new Font("Segoe UI", 10.5f);
         private readonly Font _durationBadgeFont = new Font("Consolas", 8f);
+        private readonly Font _autoTimeFont = new Font("Consolas", 9f, FontStyle.Italic);
 
         // Theme colors
         private Color _bgColor = Color.FromArgb(30, 30, 30);
@@ -93,6 +94,7 @@ namespace MusicBeePlugin
         private Color _progressBarColor = Color.FromArgb(88, 196, 128);
         private Color _timedPassedColor = Color.FromArgb(72, 135, 96);
         private Color _timedUpcomingColor = Color.FromArgb(85, 130, 185);
+        private Color _autoTimedColor = Color.FromArgb(205, 135, 35);
         private Color _borderColor = Color.FromArgb(65, 65, 65);
 
         public LyricsSyncerPanel(Plugin.MusicBeeApiInterface mbApi)
@@ -535,6 +537,7 @@ namespace MusicBeePlugin
                 _editGridFont?.Dispose();
                 _displayGridFont?.Dispose();
                 _durationBadgeFont?.Dispose();
+                _autoTimeFont?.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -1240,9 +1243,9 @@ namespace MusicBeePlugin
 
             if (e.ColumnIndex == ColTimeIdx)
             {
-                Color stripColor = isActive
-                    ? _progressBarColor
-                    : (progress >= 1.0 ? _timedPassedColor : _timedUpcomingColor);
+                Color stripColor = line.IsAutoTimed
+                    ? _autoTimedColor
+                    : (isActive ? _progressBarColor : (progress >= 1.0 ? _timedPassedColor : _timedUpcomingColor));
                 var stripRect = new Rectangle(e.CellBounds.Left, e.CellBounds.Top + 1, 3, Math.Max(1, e.CellBounds.Height - 2));
                 using (var stripBrush = new SolidBrush(stripColor))
                 {
@@ -1252,14 +1255,32 @@ namespace MusicBeePlugin
                 if (!isActive && progress >= 1.0)
                 {
                     var passedRect = new Rectangle(e.CellBounds.Left + 3, e.CellBounds.Bottom - 2, Math.Max(0, e.CellBounds.Width - 3), 2);
-                    using (var passedBrush = new SolidBrush(_timedPassedColor))
+                    using (var passedBrush = new SolidBrush(line.IsAutoTimed ? _autoTimedColor : _timedPassedColor))
                     {
                         e.Graphics.FillRectangle(passedBrush, passedRect);
                     }
                 }
             }
 
-            e.Paint(e.ClipBounds, DataGridViewPaintParts.Border | DataGridViewPaintParts.ContentForeground);
+            if (e.ColumnIndex == ColTimeIdx && line.IsAutoTimed)
+            {
+                e.Paint(e.ClipBounds, DataGridViewPaintParts.Border);
+                Color autoTextColor = isSelected
+                    ? Color.FromArgb(230, Color.White)
+                    : _autoTimedColor;
+                var textRect = new Rectangle(e.CellBounds.Left + 5, e.CellBounds.Top, Math.Max(1, e.CellBounds.Width - 6), e.CellBounds.Height);
+                TextRenderer.DrawText(
+                    e.Graphics,
+                    line.FormattedTimestamp,
+                    _autoTimeFont,
+                    textRect,
+                    autoTextColor,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            }
+            else
+            {
+                e.Paint(e.ClipBounds, DataGridViewPaintParts.Border | DataGridViewPaintParts.ContentForeground);
+            }
 
             // In Edit mode, draw the line's duration in milliseconds (greyed out) on the right side of the Lyrics cell.
             if (e.ColumnIndex == ColTextIdx && _isEditMode)
@@ -1872,9 +1893,14 @@ namespace MusicBeePlugin
                 {
                     _mbApi.Library_CommitTagsToFile(_currentFileUrl);
                     _mbApi.MB_RefreshPanels();
+                    foreach (var line in _doc.Lines)
+                    {
+                        line.IsAutoTimed = false;
+                    }
                     _isDirty = false;
                     _drafts.Remove(_currentFileUrl);
                     UpdateTrackLabel();
+                    _grid.Invalidate();
                     SetStatus("Saved synced lyrics to track tag.");
                 }
                 else
@@ -1937,6 +1963,7 @@ namespace MusicBeePlugin
                 if (string.IsNullOrWhiteSpace(rawVal))
                 {
                     _doc.Lines[e.RowIndex].TimestampMs = null;
+                    _doc.Lines[e.RowIndex].IsAutoTimed = false;
                     MarkDirty();
                 }
                 else
@@ -1945,6 +1972,7 @@ namespace MusicBeePlugin
                     if (parsed.HasValue)
                     {
                         _doc.Lines[e.RowIndex].TimestampMs = parsed.Value;
+                        _doc.Lines[e.RowIndex].IsAutoTimed = false;
                         _grid.Rows[e.RowIndex].Cells[ColTimeIdx].Value = _doc.Lines[e.RowIndex].FormattedTimestamp;
                         MarkDirty();
                     }
@@ -2214,22 +2242,22 @@ namespace MusicBeePlugin
                 return;
             }
 
-            bool allTimed = true;
+            bool allConfirmed = true;
             foreach (var l in _doc.Lines)
             {
-                if (!l.TimestampMs.HasValue)
+                if (!l.TimestampMs.HasValue || l.IsAutoTimed)
                 {
-                    allTimed = false;
+                    allConfirmed = false;
                     break;
                 }
             }
 
             bool clearExisting = false;
-            if (allTimed)
+            if (allConfirmed)
             {
                 var res = MessageBox.Show(
                     this,
-                    "All lines already have timestamps. Clear them and run a fresh waveform Auto-Sync? (You can Undo with Ctrl+Z.)",
+                    "All lines already have confirmed timestamps. Clear them and run a fresh waveform Auto-Sync? (You can Undo with Ctrl+Z.)",
                     "Waveform Auto-Sync",
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Question);
@@ -2320,7 +2348,10 @@ namespace MusicBeePlugin
             if (clearExisting)
             {
                 for (int i = 0; i < _doc.Lines.Count; i++)
+                {
                     _doc.Lines[i].TimestampMs = null;
+                    _doc.Lines[i].IsAutoTimed = false;
+                }
             }
 
             BeatTrackResult beatsToUse = (string.Equals(_beatsFileUrl, _currentFileUrl, StringComparison.OrdinalIgnoreCase) && _beats.HasBeats)

@@ -11,16 +11,18 @@ namespace MusicBeePlugin
     {
         public int? TimestampMs { get; set; }
         public string Text { get; set; }
+        public bool IsAutoTimed { get; set; }
 
-        public LrcLine(int? timestampMs, string text)
+        public LrcLine(int? timestampMs, string text, bool isAutoTimed = false)
         {
             TimestampMs = timestampMs;
             Text = text ?? string.Empty;
+            IsAutoTimed = isAutoTimed;
         }
 
         public LrcLine Clone()
         {
-            return new LrcLine(TimestampMs, Text);
+            return new LrcLine(TimestampMs, Text, IsAutoTimed);
         }
 
         public string FormattedTimestamp => TimestampMs.HasValue
@@ -204,12 +206,14 @@ namespace MusicBeePlugin
         {
             if (index < 0 || index >= Lines.Count) return;
             Lines[index].TimestampMs = Math.Max(0, currentMs + reactionOffsetMs);
+            Lines[index].IsAutoTimed = false;
         }
 
         public void ClearTimestamp(int index)
         {
             if (index < 0 || index >= Lines.Count) return;
             Lines[index].TimestampMs = null;
+            Lines[index].IsAutoTimed = false;
         }
 
         public int ShiftTimestamps(int startIndex, int endIndex, int deltaMs)
@@ -224,6 +228,7 @@ namespace MusicBeePlugin
                 if (Lines[i].TimestampMs.HasValue)
                 {
                     Lines[i].TimestampMs = Math.Max(0, Lines[i].TimestampMs.Value + deltaMs);
+                    Lines[i].IsAutoTimed = false;
                     changed++;
                 }
             }

@@ -110,12 +110,19 @@ namespace MusicBeePlugin
             int vocalStartMs = (int)Math.Round(vocalStartBin * binMs);
             int vocalEndMs = (int)Math.Round(vocalEndBin * binMs);
 
-            // Collect existing timed anchors
+            // Collect manually confirmed anchors; clear any previous auto-timed estimates so they recalculate
             var anchors = new List<int>();
             for (int i = 0; i < doc.Lines.Count; i++)
             {
-                if (doc.Lines[i].TimestampMs.HasValue)
+                if (doc.Lines[i].TimestampMs.HasValue && !doc.Lines[i].IsAutoTimed)
+                {
                     anchors.Add(i);
+                }
+                else if (doc.Lines[i].IsAutoTimed)
+                {
+                    doc.Lines[i].TimestampMs = null;
+                    doc.Lines[i].IsAutoTimed = false;
+                }
             }
 
             int linesSynced = 0;
@@ -237,6 +244,7 @@ namespace MusicBeePlugin
                     snappedMs = Math.Max(startMs, Math.Min(endMs - 20, snappedMs));
 
                     doc.Lines[lineIdx].TimestampMs = snappedMs;
+                    doc.Lines[lineIdx].IsAutoTimed = true;
                     prevAssignedMs = snappedMs;
                     synced++;
                 }

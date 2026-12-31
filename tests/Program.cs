@@ -305,10 +305,12 @@ namespace LrcSyncTests
                 vocal[i] = isVerse ? 0.85f : 0.03f;
             }
 
-            // Full-song auto-sync (no anchors)
+            // Full-song auto-sync (no anchors) -> all lines marked IsAutoTimed
             var doc = LrcDocument.Parse("Verse one line A\nVerse one line B\n\nVerse two line A\nVerse two line B");
             var res = WaveformAutoSyncer.AutoSync(doc, vocal, durationMs);
             AssertEqual(5, res.LinesSynced, "All 5 lines synced");
+            if (!doc.Lines[0].IsAutoTimed || !doc.Lines[3].IsAutoTimed)
+                throw new Exception("Expected auto-synced lines to be marked IsAutoTimed");
             if (doc.Lines[0].TimestampMs < 4500 || doc.Lines[0].TimestampMs > 6000)
                 throw new Exception($"Expected line 0 near 5000ms (after intro), got {doc.Lines[0].TimestampMs}");
             // Monotonic timestamps
@@ -317,6 +319,16 @@ namespace LrcSyncTests
                 if (doc.Lines[i].TimestampMs <= doc.Lines[i - 1].TimestampMs)
                     throw new Exception($"Expected monotonic timestamps at line {i}");
             }
+
+            // Iterative refinement: user manually fixes line 3 (becomes confirmed anchor), then runs AutoSync again
+            doc.StampLine(3, 18000, 0);
+            AssertEqual(false, doc.Lines[3].IsAutoTimed, "Manually stamped line is confirmed");
+            var resIter = WaveformAutoSyncer.AutoSync(doc, vocal, durationMs);
+            AssertEqual(1, resIter.AnchorsPreserved, "Confirmed line preserved as anchor");
+            AssertEqual(4, resIter.LinesSynced, "Remaining 4 auto lines recomputed");
+            AssertEqual(18000, doc.Lines[3].TimestampMs, "Confirmed anchor timestamp unchanged");
+            AssertEqual(false, doc.Lines[3].IsAutoTimed, "Confirmed anchor stays confirmed");
+            AssertEqual(true, doc.Lines[0].IsAutoTimed, "Recomputed line stays auto-timed");
 
             // Anchor-preserving auto-sync
             var anchored = LrcDocument.Parse("[00:05.00]Start\nMiddle line\n[00:12.00]End");
