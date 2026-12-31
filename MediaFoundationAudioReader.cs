@@ -64,6 +64,178 @@ namespace MusicBeePlugin
         private static extern int MFCreateSourceReaderFromURL(string pwszURL, IntPtr pAttributes, out IMFSourceReader ppSourceReader);
 
         /// <summary>
+        /// Decodes the audio file to 16 kHz mono 32-bit float PCM (Whisper's native input format)
+        /// using Windows Media Foundation's built-in resampler.
+        /// </summary>
+        public static float[] ExtractMono16kHzPcm(
+            string filePath,
+            int expectedDurationMs,
+            Action<int> reportProgressPercent,
+            CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrWhiteSpace(filePath))
+                return null;
+
+            bool mfStarted = false;
+            IMFSourceReader reader = null;
+            IMFMediaType partialType = null;
+            IMFMediaType actualType = null;
+
+            try
+            {
+                int hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+                if (hr < 0) return null;
+                mfStarted = true;
+
+                hr = MFCreateSourceReaderFromURL(filePath, IntPtr.Zero, out reader);
+                if (hr < 0 || reader == null) return null;
+
+                reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, false);
+                hr = reader.SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM, true);
+                if (hr < 0) return null;
+
+                hr = MFCreateMediaType(out partialType);
+                if (hr < 0 || partialType == null) return null;
+
+                partialType.SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+                partialType.SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Float);
+                partialType.SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 1);
+                partialType.SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, 16000);
+
+                hr = reader.SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, IntPtr.Zero, partialType);
+                if (hr < 0) return null;
+
+                hr = reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, out actualType);
+                if (hr < 0 || actualType == null) return null;
+
+                actualType.GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, out uint channels);
+                actualType.GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, out uint sampleRate);
+                if (channels == 0) channels = 1;
+                if (sampleRate == 0) sampleRate = 16000;
+
+                int initialCap = expectedDurationMs > 0 ? (int)((expectedDurationMs / 1000.0) * 16000) + 16000 : 16000 * 180;
+                var samples = new List<float>(initialCap);
+                double duration100ns = expectedDurationMs > 0 ? expectedDurationMs * 10000.0 : 0.0;
+                int lastReportedPct = -1;
+                byte[] managedBytes = null;
+
+                while (!cancellationToken.IsCancellationRequested)
+                {
+                    hr = reader.ReadSample(
+                        MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+                        0,
+                        out _,
+                        out int streamFlags,
+                        out long timestamp100ns,
+                        out IMFSample sample);
+
+                    if (hr < 0) break;
+
+                    if (sample != null)
+                    {
+                        IMFMediaBuffer buffer = null;
+                        try
+                        {
+                            hr = sample.ConvertToContiguousBuffer(out buffer);
+                            if (hr >= 0 && buffer != null)
+                            {
+                                hr = buffer.Lock(out IntPtr dataPtr, out _, out int currentLength);
+                                if (hr >= 0 && currentLength > 0)
+                                {
+                                    try
+                                    {
+                                        if (managedBytes == null || managedBytes.Length < currentLength)
+                                            managedBytes = new byte[Math.Max(currentLength, 16384)];
+                                        Marshal.Copy(dataPtr, managedBytes, 0, currentLength);
+
+                                        int ch = (int)channels;
+                                        int frames = (currentLength / 4) / ch;
+                                        for (int f = 0; f < frames; f++)
+                                        {
+                                            int baseByte = f * ch * 4;
+                                            if (ch == 1)
+                                            {
+                                                samples.Add(BitConverter.ToSingle(managedBytes, baseByte));
+                                            }
+                                            else
+                                            {
+                                                float sum = 0f;
+                                                for (int c = 0; c < ch; c++)
+                                                    sum += BitConverter.ToSingle(managedBytes, baseByte + c * 4);
+                                                samples.Add(sum / ch);
+                                            }
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        buffer.Unlock();
+                                    }
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            if (buffer != null) Marshal.ReleaseComObject(buffer);
+                            Marshal.ReleaseComObject(sample);
+                        }
+
+                        if (duration100ns > 0 && reportProgressPercent != null)
+                        {
+                            int pct = Math.Max(0, Math.Min(99, (int)Math.Round((timestamp100ns / duration100ns) * 100.0)));
+                            if (pct >= lastReportedPct + 5 || lastReportedPct < 0)
+                            {
+                                lastReportedPct = pct;
+                                reportProgressPercent(pct);
+                            }
+                        }
+                    }
+
+                    if ((streamFlags & MF_SOURCE_READERF_ENDOFSTREAM) != 0)
+                        break;
+                }
+
+                if (cancellationToken.IsCancellationRequested || samples.Count < 1600)
+                    return null;
+
+                // If Media Foundation returned a different sample rate, linearly resample to 16 kHz
+                if (sampleRate != 16000)
+                {
+                    double ratio = (double)sampleRate / 16000.0;
+                    int outLen = (int)Math.Round(samples.Count / ratio);
+                    var resampled = new float[outLen];
+                    for (int i = 0; i < outLen; i++)
+                    {
+                        double srcPos = i * ratio;
+                        int idx = (int)srcPos;
+                        double frac = srcPos - idx;
+                        float s0 = samples[Math.Min(idx, samples.Count - 1)];
+                        float s1 = samples[Math.Min(idx + 1, samples.Count - 1)];
+                        resampled[i] = (float)(s0 + (s1 - s0) * frac);
+                    }
+                    reportProgressPercent?.Invoke(100);
+                    return resampled;
+                }
+
+                reportProgressPercent?.Invoke(100);
+                return samples.ToArray();
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                if (actualType != null) Marshal.ReleaseComObject(actualType);
+                if (partialType != null) Marshal.ReleaseComObject(partialType);
+                if (reader != null) Marshal.ReleaseComObject(reader);
+                if (mfStarted)
+                {
+                    try { MFShutdown(); } catch { }
+                }
+            }
+        }
+
+        /// <summary>
         /// Decodes the audio file and returns a ~20ms-binned low-frequency-weighted amplitude envelope.
         /// Returns null if the file cannot be decoded or is cancelled.
         /// </summary>

@@ -2,5 +2,8 @@
   <Folder Name="/tests/">
     <Project Path="tests/LrcSyncTests.csproj" />
   </Folder>
+  <Folder Name="/worker/">
+    <Project Path="worker/LyricsSyncer.WhisperWorker.csproj" />
+  </Folder>
   <Project Path="mb_LyricsSyncer.csproj" />
 </Solution>

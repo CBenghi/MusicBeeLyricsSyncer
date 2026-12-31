@@ -10,9 +10,11 @@ A dockable **Lyrics Syncer** plugin for [MusicBee](https://getmusicbee.com/) bui
 - **Live progress & duration indicators**: Sweeping progress bar on the active line, intro countdown bar along the top edge of the first timed line, context-aware scrolling (15–20% above/below), and right-aligned line duration in milliseconds in Edit mode.
 - **Tap-to-sync (default ON)**: Press `Space` (or `Ctrl+Enter`) to stamp the current timestamp with a configurable reaction-time offset (default `-150 ms`) and auto-advance.
 - **Inline multi-row shifting**: Compact `«` (`-250ms`), `‹` (`-50ms`), `›` (`+50ms`), `»` (`+250ms`) buttons on every line that act on all selected lines when multiple rows are selected.
-- **Distribute & Waveform Auto-Sync**:
+- **Distribute & Auto-Sync (`⚡ Auto ▾` / `✕ Auto`)**:
   - **⇿ Len / Even / Gaps** — interpolate intermediate timestamps proportionally by length, evenly, or across all untimed gaps.
-  - **⚡ Auto / ✕ Auto** — local Windows Media Foundation waveform auto-sync (using center-dominant vocal isolation, 3–8 Hz syllable modulation, and ZCR/sibilance cues). Auto-timed lines appear in italic amber and recalculate around manually confirmed anchors on repeated **⚡ Auto** runs; **Save** prompts whether to keep or clear unconfirmed auto-timings.
+  - **AI Sync — Whisper Base / Tiny** — 100% C# 64-bit `Whisper.net` CPU worker with on-demand quantized model download (~60 MB `Base Q5_1`, multilingual) and fuzzy word-to-line alignment (~1.3 s 0-anchor median accuracy).
+  - **Fast Waveform Sync** — instant local Windows Media Foundation vocal-band auto-sync.
+  - Auto-timed lines appear in italic amber and recalculate around manually confirmed anchors on repeated runs; **✕ Auto** clears them and **Save** prompts whether to keep or discard unconfirmed auto-timings.
 - **Optional Beat Detection (`Beats`, off by default)**: Renders subtle vertical beat bars behind timed lyrics with live analysis progress.
 - **Lyrics retrieval & smart paste**: **Fetch ▾** menu (MusicBee downloaded lyrics, LRCLIB synced/plain search, Google search in browser) and **Paste** with automatic Google HTML lyrics-to-plain-text conversion.
 - **Unsaved-edit protection**: Preserves unsaved edits in memory if a song ends or advances before you click **Save** (`Ctrl+S`) or **`.lrc`**.

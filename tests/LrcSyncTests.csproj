@@ -12,5 +12,6 @@
     <Compile Include="..\BeatDetector.cs" Link="BeatDetector.cs" />
     <Compile Include="..\MediaFoundationAudioReader.cs" Link="MediaFoundationAudioReader.cs" />
     <Compile Include="..\WaveformAutoSyncer.cs" Link="WaveformAutoSyncer.cs" />
+    <Compile Include="..\WordToLineAligner.cs" Link="WordToLineAligner.cs" />
   </ItemGroup>
 </Project>

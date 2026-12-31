@@ -108,7 +108,25 @@ Evaluated against real synced MP3s across two disjoint sets (10-track developmen
 
 *(We also tested a 3-band amplitude self-similarity "Chorus Mirror" heuristic and a Vocal-to-Bass contrast ratio; both regressed on the 13-track held-out set despite looking good on the dev set, so both were rejected and removed to avoid overfitting.)*
 
-### Known Limitations
-- **Waveforms cannot recognize words**: Center-panned instrumental solos (e.g., guitar/synth/sax solos occupying 300–3,400 Hz) look similar to singing in an amplitude envelope. As a result, 0-anchor auto-sync is a rough first pass rather than a finished sync.
-- **Best practical workflow**: Stamp 2–4 section anchors (or run `⚡ Auto`, fix a few misaligned chorus/verse starts, and press `⚡ Auto` again), then fine-tune with the inline `« ‹ › »` buttons.
-- **Next step for sub-second 0-anchor accuracy**: True word-level forced alignment requires a speech/vocal-alignment model (such as local Whisper / `stable-ts`) rather than waveform heuristics alone.
+---
+
+## 5. Local Whisper AI Sync (`Whisper.net` 64-bit C# Worker)
+
+Implemented in `worker/LyricsSyncer.WhisperWorker.csproj`, `worker/Program.cs`, and `WordToLineAligner.cs`.
+
+Because MusicBee is a 32-bit (x86) process, Whisper inference runs in an out-of-process 64-bit C# worker (`LyricsSyncerWorker\LyricsSyncer.WhisperWorker.exe`) communicating progress and recognized words over `stdout`:
+
+1. **On-demand model download**: Downloads quantized multilingual GGML weights (`Base Q5_1` ~60 MB or `Tiny Q5_1` ~32 MB) on first use into `%LOCALAPPDATA%\MusicBeeLyricsSyncer\models\`, running 100% offline thereafter on CPU.
+2. **16 kHz mono PCM decoding**: Reuses `MediaFoundationAudioReader.ExtractMono16kHzPcm` (Media Foundation's built-in resampler) to feed Whisper's native format.
+3. **Fuzzy word-to-line alignment (`WordToLineAligner.cs`)**: Aligns Whisper's recognized timed words to the track's known lyric lines using global Needleman-Wunsch Dynamic Programming with Levenshtein word similarity (`>= 0.60`), respecting any manually confirmed anchors and smoothly interpolating missed lines.
+
+### Whisper 0-Anchor CPU Benchmark (5 English & Italian Tracks)
+
+| Track | CPU Time | Recognized Words | 0-Anchor Median | 0-Anchor MAE |
+|---|---:|---:|---:|---:|
+| *4 Non Blondes – What's Up* | 47.8 s | 254 | **0.83 s** | 4.99 s |
+| *Aerosmith – Rag Doll* | 33.7 s | 270 | **1.47 s** | 1.34 s |
+| *Aerosmith – I Don't Want to Miss a Thing* | 32.7 s | 360 | **1.67 s** | 1.79 s |
+| *Elisa – Luce* (Italian) | 69.4 s | 210 | **1.42 s** | 2.68 s |
+| *Francesco Guccini – Un Altro Giorno Andato* (Italian) | 35.3 s | 348 | **0.89 s** | 1.08 s |
+| **Overall (0 anchors)** | ~35–48 s | — | **1.33 s** | **2.46 s** |

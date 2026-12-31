@@ -1,0 +1,348 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace MusicBeePlugin
+{
+    public sealed class TimedWord
+    {
+        public string Word { get; }
+        public int StartMs { get; }
+        public int EndMs { get; }
+
+        public TimedWord(string word, int startMs, int endMs)
+        {
+            Word = word ?? string.Empty;
+            StartMs = startMs;
+            EndMs = Math.Max(startMs, endMs);
+        }
+    }
+
+    /// <summary>
+    /// Aligns Whisper-recognized timed words to known lyric lines using fuzzy global
+    /// sequence alignment (Needleman-Wunsch with Levenshtein word similarity), respecting
+    /// any manually confirmed anchors and interpolating unmatched lines cleanly.
+    /// </summary>
+    public static class WordToLineAligner
+    {
+        private sealed class LyricToken
+        {
+            public string NormWord;
+            public int LineIndex;
+            public int WordIndexInLine;
+            public int TotalWordsInLine;
+        }
+
+        public static int Align(LrcDocument doc, IList<TimedWord> recognizedWords, int durationMs)
+        {
+            if (doc == null || doc.Lines.Count == 0 || recognizedWords == null || recognizedWords.Count == 0)
+                return 0;
+
+            // Normalize recognized words
+            var rec = new List<TimedWord>(recognizedWords.Count);
+            foreach (var w in recognizedWords)
+            {
+                string nw = NormalizeWord(w.Word);
+                if (!string.IsNullOrEmpty(nw))
+                    rec.Add(new TimedWord(nw, w.StartMs, w.EndMs));
+            }
+            if (rec.Count == 0) return 0;
+
+            // Identify manually confirmed anchors; clear previous auto-timed estimates
+            var anchors = new List<int>();
+            for (int i = 0; i < doc.Lines.Count; i++)
+            {
+                if (doc.Lines[i].TimestampMs.HasValue && !doc.Lines[i].IsAutoTimed)
+                {
+                    anchors.Add(i);
+                }
+                else if (doc.Lines[i].IsAutoTimed)
+                {
+                    doc.Lines[i].TimestampMs = null;
+                    doc.Lines[i].IsAutoTimed = false;
+                }
+            }
+
+            int totalSynced = 0;
+            if (anchors.Count == 0)
+            {
+                totalSynced += AlignSpan(doc, 0, doc.Lines.Count - 1, 0, durationMs, rec);
+            }
+            else
+            {
+                int first = anchors[0];
+                if (first > 0)
+                {
+                    int endMs = doc.Lines[first].TimestampMs.Value;
+                    totalSynced += AlignSpan(doc, 0, first - 1, 0, endMs, FilterWords(rec, 0, endMs));
+                }
+
+                for (int a = 0; a < anchors.Count - 1; a++)
+                {
+                    int startIdx = anchors[a];
+                    int endIdx = anchors[a + 1];
+                    if (endIdx - startIdx >= 2)
+                    {
+                        int startMs = doc.Lines[startIdx].TimestampMs.Value;
+                        int endMs = doc.Lines[endIdx].TimestampMs.Value;
+                        totalSynced += AlignSpan(doc, startIdx + 1, endIdx - 1, startMs, endMs, FilterWords(rec, startMs, endMs));
+                    }
+                }
+
+                int last = anchors[anchors.Count - 1];
+                if (last < doc.Lines.Count - 1)
+                {
+                    int startMs = doc.Lines[last].TimestampMs.Value;
+                    totalSynced += AlignSpan(doc, last + 1, doc.Lines.Count - 1, startMs, durationMs, FilterWords(rec, startMs, durationMs));
+                }
+            }
+
+            return totalSynced;
+        }
+
+        private static List<TimedWord> FilterWords(List<TimedWord> all, int minMs, int maxMs)
+        {
+            var list = new List<TimedWord>();
+            foreach (var w in all)
+            {
+                if (w.StartMs >= minMs - 500 && w.StartMs <= maxMs + 500)
+                    list.Add(w);
+            }
+            return list;
+        }
+
+        private static int AlignSpan(
+            LrcDocument doc,
+            int fromLine,
+            int toLine,
+            int minMs,
+            int maxMs,
+            List<TimedWord> rec)
+        {
+            if (toLine < fromLine) return 0;
+
+            var lyricTokens = new List<LyricToken>();
+            for (int lineIdx = fromLine; lineIdx <= toLine; lineIdx++)
+            {
+                var words = TokenizeLine(doc.Lines[lineIdx].Text);
+                for (int w = 0; w < words.Count; w++)
+                {
+                    lyricTokens.Add(new LyricToken
+                    {
+                        NormWord = words[w],
+                        LineIndex = lineIdx,
+                        WordIndexInLine = w,
+                        TotalWordsInLine = words.Count
+                    });
+                }
+            }
+
+            int m = lyricTokens.Count;
+            int n = rec.Count;
+
+            var matchedLineMs = new Dictionary<int, int>();
+
+            if (m > 0 && n > 0)
+            {
+                // Global fuzzy sequence alignment (Needleman-Wunsch)
+                // Scoring: exact match = +3.0, fuzzy match >= 0.6 = +3.0*sim - 0.5, mismatch = -1.2, gap = -0.7
+                const float gapPenalty = -0.7f;
+                var dp = new float[m + 1, n + 1];
+                var trace = new byte[m + 1, n + 1]; // 1=diag, 2=up (skip lyric), 3=left (skip rec)
+
+                for (int i = 1; i <= m; i++) { dp[i, 0] = i * gapPenalty; trace[i, 0] = 2; }
+                for (int j = 1; j <= n; j++) { dp[0, j] = j * gapPenalty; trace[0, j] = 3; }
+
+                for (int i = 1; i <= m; i++)
+                {
+                    string lw = lyricTokens[i - 1].NormWord;
+                    for (int j = 1; j <= n; j++)
+                    {
+                        float sim = WordSimilarity(lw, rec[j - 1].Word);
+                        float subScore = sim >= 0.55f ? (3.0f * sim - 0.4f) : -1.2f;
+
+                        float diag = dp[i - 1, j - 1] + subScore;
+                        float up = dp[i - 1, j] + gapPenalty;
+                        float left = dp[i, j - 1] + gapPenalty;
+
+                        if (diag >= up && diag >= left)
+                        {
+                            dp[i, j] = diag;
+                            trace[i, j] = 1;
+                        }
+                        else if (up >= left)
+                        {
+                            dp[i, j] = up;
+                            trace[i, j] = 2;
+                        }
+                        else
+                        {
+                            dp[i, j] = left;
+                            trace[i, j] = 3;
+                        }
+                    }
+                }
+
+                // Backtrack to collect confident word matches per line
+                var lineMatches = new Dictionary<int, List<Tuple<int, int>>>(); // lineIdx -> list of (wordIdxInLine, startMs)
+                int ci = m, cj = n;
+                while (ci > 0 && cj > 0)
+                {
+                    byte dir = trace[ci, cj];
+                    if (dir == 1)
+                    {
+                        float sim = WordSimilarity(lyricTokens[ci - 1].NormWord, rec[cj - 1].Word);
+                        if (sim >= 0.60f)
+                        {
+                            int li = lyricTokens[ci - 1].LineIndex;
+                            if (!lineMatches.TryGetValue(li, out var list))
+                            {
+                                list = new List<Tuple<int, int>>();
+                                lineMatches[li] = list;
+                            }
+                            list.Add(Tuple.Create(lyricTokens[ci - 1].WordIndexInLine, rec[cj - 1].StartMs));
+                        }
+                        ci--;
+                        cj--;
+                    }
+                    else if (dir == 2) ci--;
+                    else cj--;
+                }
+
+                // Estimate each matched line's start timestamp from its earliest matched word
+                foreach (var kv in lineMatches)
+                {
+                    var matches = kv.Value;
+                    matches.Sort((a, b) => a.Item1.CompareTo(b.Item1));
+                    int firstWordIdx = matches[0].Item1;
+                    int firstWordMs = matches[0].Item2;
+
+                    // If the first matched word isn't word 0 of the line, step back ~260ms per earlier word
+                    int estimatedStart = Math.Max(minMs, firstWordMs - firstWordIdx * 260);
+                    matchedLineMs[kv.Key] = estimatedStart;
+                }
+            }
+
+            // Assign matched timestamps (enforcing monotonicity)
+            int synced = 0;
+            int prevMs = minMs;
+            for (int i = fromLine; i <= toLine; i++)
+            {
+                if (matchedLineMs.TryGetValue(i, out int ts))
+                {
+                    if (ts < prevMs) ts = prevMs;
+                    if (maxMs > 0 && ts > maxMs) ts = maxMs;
+                    doc.Lines[i].TimestampMs = ts;
+                    doc.Lines[i].IsAutoTimed = true;
+                    prevMs = ts;
+                    synced++;
+                }
+            }
+
+            // Interpolate any unmatched lines smoothly between surrounding matched/anchor lines
+            int spanStart = fromLine;
+            while (spanStart <= toLine)
+            {
+                if (doc.Lines[spanStart].TimestampMs.HasValue)
+                {
+                    spanStart++;
+                    continue;
+                }
+
+                int spanEnd = spanStart;
+                while (spanEnd + 1 <= toLine && !doc.Lines[spanEnd + 1].TimestampMs.HasValue)
+                    spanEnd++;
+
+                int leftMs = (spanStart > 0 && doc.Lines[spanStart - 1].TimestampMs.HasValue)
+                    ? doc.Lines[spanStart - 1].TimestampMs.Value + 1800
+                    : minMs;
+                int rightMs = (spanEnd + 1 < doc.Lines.Count && doc.Lines[spanEnd + 1].TimestampMs.HasValue)
+                    ? doc.Lines[spanEnd + 1].TimestampMs.Value
+                    : (maxMs > leftMs ? maxMs : leftMs + (spanEnd - spanStart + 1) * 3000);
+
+                if (rightMs <= leftMs) rightMs = leftMs + (spanEnd - spanStart + 1) * 500;
+
+                int count = spanEnd - spanStart + 1;
+                for (int k = 0; k < count; k++)
+                {
+                    double frac = (double)k / Math.Max(1, count);
+                    int interpMs = leftMs + (int)Math.Round((rightMs - leftMs) * frac);
+                    doc.Lines[spanStart + k].TimestampMs = Math.Max(0, interpMs);
+                    doc.Lines[spanStart + k].IsAutoTimed = true;
+                    synced++;
+                }
+
+                spanStart = spanEnd + 1;
+            }
+
+            return synced;
+        }
+
+        private static List<string> TokenizeLine(string line)
+        {
+            var words = new List<string>();
+            if (string.IsNullOrWhiteSpace(line)) return words;
+
+            var sb = new StringBuilder();
+            foreach (char c in line)
+            {
+                if (char.IsLetterOrDigit(c))
+                {
+                    sb.Append(char.ToLowerInvariant(c));
+                }
+                else if (c != '\'' && c != '’')
+                {
+                    if (sb.Length > 0)
+                    {
+                        words.Add(sb.ToString());
+                        sb.Clear();
+                    }
+                }
+            }
+            if (sb.Length > 0) words.Add(sb.ToString());
+            return words;
+        }
+
+        private static string NormalizeWord(string word)
+        {
+            if (string.IsNullOrWhiteSpace(word)) return string.Empty;
+            var sb = new StringBuilder(word.Length);
+            foreach (char c in word)
+            {
+                if (char.IsLetterOrDigit(c)) sb.Append(char.ToLowerInvariant(c));
+            }
+            return sb.ToString();
+        }
+
+        private static float WordSimilarity(string a, string b)
+        {
+            if (a == b) return 1.0f;
+            int maxLen = Math.Max(a.Length, b.Length);
+            if (maxLen == 0) return 1.0f;
+            if (Math.Abs(a.Length - b.Length) > maxLen / 2 + 1) return 0.0f;
+
+            int dist = Levenshtein(a, b);
+            return Math.Max(0.0f, 1.0f - (float)dist / maxLen);
+        }
+
+        private static int Levenshtein(string a, string b)
+        {
+            int la = a.Length, lb = b.Length;
+            var prev = new int[lb + 1];
+            var curr = new int[lb + 1];
+            for (int j = 0; j <= lb; j++) prev[j] = j;
+
+            for (int i = 1; i <= la; i++)
+            {
+                curr[0] = i;
+                for (int j = 1; j <= lb; j++)
+                {
+                    int cost = a[i - 1] == b[j - 1] ? 0 : 1;
+                    curr[j] = Math.Min(Math.Min(curr[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost);
+                }
+                var tmp = prev; prev = curr; curr = tmp;
+            }
+            return prev[lb];
+        }
+    }
+}

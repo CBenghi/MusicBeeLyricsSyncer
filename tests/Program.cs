@@ -27,6 +27,7 @@ namespace LrcSyncTests
             Test("BeatDetector detects 120 BPM pulse train and range queries", TestBeatDetector);
             Test("MediaFoundationAudioReader decodes WAV with progress and detects beats", TestMediaFoundationDecoder);
             Test("WaveformAutoSyncer skips intro/outro and respects anchors", TestWaveformAutoSyncer);
+            Test("WordToLineAligner aligns fuzzy words to lyric lines", TestWordToLineAligner);
             Test("Undo and Redo history", TestUndoRedo);
 
             Console.WriteLine($"\nResults: {_passed} passed, {_failed} failed.");
@@ -339,6 +340,32 @@ namespace LrcSyncTests
             AssertEqual(12000, anchored.Lines[2].TimestampMs, "Anchor 2 unchanged");
             if (anchored.Lines[1].TimestampMs <= 5000 || anchored.Lines[1].TimestampMs >= 12000)
                 throw new Exception($"Expected middle line between 5000 and 12000, got {anchored.Lines[1].TimestampMs}");
+        }
+
+        private static void TestWordToLineAligner()
+        {
+            var doc = LrcDocument.Parse("Livin' on a prayer\nTake my hand we'll make it\nI swear");
+            var words = new[]
+            {
+                new TimedWord("living", 12000, 12500),
+                new TimedWord("on", 12500, 12700),
+                new TimedWord("the", 12700, 12900),
+                new TimedWord("prayer", 12900, 13600),
+                new TimedWord("take", 15500, 15900),
+                new TimedWord("my", 15900, 16200),
+                new TimedWord("hand", 16200, 16700),
+                new TimedWord("make", 17200, 17600),
+                new TimedWord("it", 17600, 17900),
+                new TimedWord("i", 19000, 19200),
+                new TimedWord("swear", 19200, 20000)
+            };
+
+            int synced = WordToLineAligner.Align(doc, words, 30000);
+            AssertEqual(3, synced, "All 3 lines aligned");
+            AssertEqual(12000, doc.Lines[0].TimestampMs, "Line 0 matched");
+            AssertEqual(15500, doc.Lines[1].TimestampMs, "Line 1 matched");
+            AssertEqual(19000, doc.Lines[2].TimestampMs, "Line 2 matched");
+            AssertEqual(true, doc.Lines[0].IsAutoTimed, "Marked auto-timed");
         }
 
         private static void TestUndoRedo()

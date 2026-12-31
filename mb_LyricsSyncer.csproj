@@ -19,6 +19,7 @@
     <Compile Include="BeatDetector.cs" />
     <Compile Include="MediaFoundationAudioReader.cs" />
     <Compile Include="WaveformAutoSyncer.cs" />
+    <Compile Include="WordToLineAligner.cs" />
     <Compile Include="LyricsSyncerPanel.cs" />
     <Compile Include="Plugin.cs" />
   </ItemGroup>

@@ -52,6 +52,7 @@ namespace MusicBeePlugin
         private BeatTrackResult _beats = BeatTrackResult.Empty;
         private string _beatsFileUrl;
         private CancellationTokenSource _beatCts;
+        private Process _activeWorkerProcess;
 
         // Loop selection state
         private bool _loopEnabled;
@@ -69,6 +70,7 @@ namespace MusicBeePlugin
         private readonly FlowLayoutPanel _syncBar;
         private readonly TableLayoutPanel _bottomBar;
         private readonly ContextMenuStrip _fetchMenu;
+        private readonly ContextMenuStrip _autoSyncMenu;
         private readonly Button _btnPlayPause;
         private readonly CheckBox _chkTapMode;
         private readonly CheckBox _chkAutoFollow;
@@ -310,10 +312,20 @@ namespace MusicBeePlugin
             _chkShowBeats.CheckedChanged += (s, e) => OnShowBeatsChanged();
             _syncBar.Controls.Add(_chkShowBeats);
 
+            _autoSyncMenu = new ContextMenuStrip();
+            _autoSyncMenu.Items.Add("AI Sync — Whisper Base (accurate, ~35s)", null, (s, e) => StartWhisperAutoSync("base"));
+            _autoSyncMenu.Items.Add("AI Sync — Whisper Tiny (faster, ~15s)", null, (s, e) => StartWhisperAutoSync("tiny"));
+            _autoSyncMenu.Items.Add(new ToolStripSeparator());
+            _autoSyncMenu.Items.Add("Fast Waveform Sync (~2s)", null, (s, e) => StartWaveformAutoSync());
+
             _syncBar.Controls.Add(MakeButton("⇿ Len", "Distribute intermediate timestamps between first & last selected lines proportionally by text length", (s, e) => DistributeSelection(proportional: true)));
             _syncBar.Controls.Add(MakeButton("⇿ Even", "Distribute intermediate timestamps evenly between first & last selected lines", (s, e) => DistributeSelection(proportional: false)));
             _syncBar.Controls.Add(MakeButton("⇿ Gaps", "Interpolate all untimed gaps between timed anchors across the whole song", (s, e) => FillAllGaps()));
-            _syncBar.Controls.Add(MakeButton("⚡ Auto", "Rough waveform auto-sync for untimed lines using vocal-band energy & beats (preserves confirmed anchors; Ctrl+Z to undo)", (s, e) => StartWaveformAutoSync()));
+            _syncBar.Controls.Add(MakeButton("⚡ Auto ▾", "Auto-sync untimed lines using local Whisper AI or fast waveform analysis (preserves confirmed anchors; Ctrl+Z to undo)", (s, e) =>
+            {
+                var ctrl = (Control)s;
+                _autoSyncMenu.Show(ctrl, new Point(0, ctrl.Height));
+            }));
             _syncBar.Controls.Add(MakeButton("✕ Auto", "Clear all unconfirmed auto-synced timestamps (keeps confirmed anchors; Ctrl+Z to undo)", (s, e) => ClearAutoTimings()));
 
             // Row 3: Lyrics DataGridView
@@ -535,6 +547,7 @@ namespace MusicBeePlugin
                 _pollTimer?.Dispose();
                 _toolTip?.Dispose();
                 _fetchMenu?.Dispose();
+                _autoSyncMenu?.Dispose();
                 _editGridFont?.Dispose();
                 _displayGridFont?.Dispose();
                 _durationBadgeFont?.Dispose();
@@ -2101,6 +2114,17 @@ namespace MusicBeePlugin
                 _beatCts.Dispose();
                 _beatCts = null;
             }
+            var proc = _activeWorkerProcess;
+            _activeWorkerProcess = null;
+            if (proc != null)
+            {
+                try
+                {
+                    if (!proc.HasExited) proc.Kill();
+                }
+                catch { }
+                try { proc.Dispose(); } catch { }
+            }
             if (_beatProgressBar != null && !_beatProgressBar.IsDisposed)
             {
                 _beatProgressBar.Visible = false;
@@ -2274,6 +2298,207 @@ namespace MusicBeePlugin
                         {
                             SetStatus("Could not detect beats for this audio format (no Media Foundation decoder or BPM tag).");
                         }
+                    }));
+                }
+                catch { }
+            }, ct);
+        }
+
+        private static string FindWhisperWorkerExe()
+        {
+            string dllDir = Path.GetDirectoryName(typeof(LyricsSyncerPanel).Assembly.Location) ?? string.Empty;
+            string[] candidates =
+            {
+                Path.Combine(dllDir, "LyricsSyncerWorker", "LyricsSyncer.WhisperWorker.exe"),
+                Path.Combine(dllDir, "LyricsSyncer.WhisperWorker.exe"),
+                Path.GetFullPath(Path.Combine(dllDir, "..", "..", "..", "worker", "bin", "Release", "net10.0-windows", "LyricsSyncer.WhisperWorker.exe"))
+            };
+
+            foreach (var c in candidates)
+            {
+                if (File.Exists(c)) return c;
+            }
+            return null;
+        }
+
+        private void StartWhisperAutoSync(string modelName)
+        {
+            if (_doc.Lines.Count == 0)
+            {
+                SetStatus("No lyrics loaded to auto-sync.");
+                return;
+            }
+
+            string targetUrl = _currentFileUrl;
+            if (string.IsNullOrEmpty(targetUrl) || !File.Exists(targetUrl))
+            {
+                SetStatus("AI Auto-Sync requires a local audio file.");
+                return;
+            }
+
+            string workerExe = FindWhisperWorkerExe();
+            if (string.IsNullOrEmpty(workerExe))
+            {
+                SetStatus("Whisper worker not found (LyricsSyncerWorker\\LyricsSyncer.WhisperWorker.exe). Run deploy.ps1 first.");
+                return;
+            }
+
+            bool allConfirmed = true;
+            foreach (var l in _doc.Lines)
+            {
+                if (!l.TimestampMs.HasValue || l.IsAutoTimed)
+                {
+                    allConfirmed = false;
+                    break;
+                }
+            }
+
+            bool clearExisting = false;
+            if (allConfirmed)
+            {
+                var res = MessageBox.Show(
+                    this,
+                    "All lines already have confirmed timestamps. Clear them and run a fresh Whisper AI Auto-Sync? (You can Undo with Ctrl+Z.)",
+                    "Whisper AI Auto-Sync",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question);
+                if (res != DialogResult.Yes) return;
+                clearExisting = true;
+            }
+
+            CancelBeatDetection();
+            int dur = IsEditingNowPlayingTrack() ? _mbApi.NowPlaying_GetDuration() : _currentDurMs;
+
+            _beatCts = new CancellationTokenSource();
+            var ct = _beatCts.Token;
+            _beatProgressBar.Value = 0;
+            _beatProgressBar.Visible = true;
+            SetStatus($"Starting Whisper ({modelName}) AI sync...");
+
+            Task.Run(() =>
+            {
+                var words = new List<TimedWord>();
+                string workerError = null;
+
+                try
+                {
+                    var psi = new ProcessStartInfo(workerExe, $"\"{targetUrl}\" --model {modelName}")
+                    {
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        CreateNoWindow = true,
+                        StandardOutputEncoding = Encoding.UTF8
+                    };
+
+                    var proc = Process.Start(psi);
+                    _activeWorkerProcess = proc;
+
+                    string line;
+                    while ((line = proc.StandardOutput.ReadLine()) != null)
+                    {
+                        if (ct.IsCancellationRequested) break;
+
+                        if (line.StartsWith("PROGRESS "))
+                        {
+                            string rest = line.Substring(9);
+                            int sp = rest.IndexOf(' ');
+                            if (sp > 0 && int.TryParse(rest.Substring(0, sp), out int pct))
+                            {
+                                string msg = rest.Substring(sp + 1);
+                                try
+                                {
+                                    BeginInvoke((Action)(() =>
+                                    {
+                                        if (ct.IsCancellationRequested || IsDisposed) return;
+                                        _beatProgressBar.Value = Math.Max(0, Math.Min(100, pct));
+                                        SetStatus(msg);
+                                    }));
+                                }
+                                catch { }
+                            }
+                        }
+                        else if (line.StartsWith("WORD "))
+                        {
+                            var parts = line.Substring(5).Split('\t');
+                            if (parts.Length >= 3 &&
+                                int.TryParse(parts[0], out int startMs) &&
+                                int.TryParse(parts[1], out int endMs))
+                            {
+                                words.Add(new TimedWord(parts[2], startMs, endMs));
+                            }
+                        }
+                        else if (line.StartsWith("ERROR "))
+                        {
+                            workerError = line.Substring(6);
+                        }
+                    }
+
+                    if (!ct.IsCancellationRequested)
+                    {
+                        proc.WaitForExit();
+                    }
+                    else
+                    {
+                        try { if (!proc.HasExited) proc.Kill(); } catch { }
+                    }
+
+                    if (_activeWorkerProcess == proc)
+                        _activeWorkerProcess = null;
+                    proc.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    workerError = ex.Message;
+                }
+
+                if (ct.IsCancellationRequested || IsDisposed) return;
+
+                try
+                {
+                    BeginInvoke((Action)(() =>
+                    {
+                        if (ct.IsCancellationRequested || IsDisposed) return;
+                        _beatProgressBar.Visible = false;
+                        _beatProgressBar.Value = 0;
+
+                        if (!string.Equals(_currentFileUrl, targetUrl, StringComparison.OrdinalIgnoreCase))
+                            return;
+
+                        if (!string.IsNullOrEmpty(workerError))
+                        {
+                            SetStatus("Whisper AI sync failed: " + workerError);
+                            return;
+                        }
+
+                        if (words.Count == 0)
+                        {
+                            SetStatus("Whisper did not recognize any sung words in this track.");
+                            return;
+                        }
+
+                        _history.PushSnapshot(_doc);
+                        if (clearExisting)
+                        {
+                            for (int i = 0; i < _doc.Lines.Count; i++)
+                            {
+                                _doc.Lines[i].TimestampMs = null;
+                                _doc.Lines[i].IsAutoTimed = false;
+                            }
+                        }
+
+                        int effectiveDur = dur > 2000 ? dur : words[words.Count - 1].EndMs + 3000;
+                        int synced = WordToLineAligner.Align(_doc, words, effectiveDur);
+                        if (synced == 0)
+                        {
+                            _doc = _history.Undo(_doc);
+                            SetStatus("Whisper AI sync did not update any lines.");
+                            return;
+                        }
+
+                        MarkDirty();
+                        RefreshGrid(0);
+                        SetStatus($"Whisper AI synced {synced} line(s) from {words.Count} recognized words. Press Ctrl+Z to undo.");
                     }));
                 }
                 catch { }

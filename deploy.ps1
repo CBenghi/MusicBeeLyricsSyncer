@@ -4,6 +4,9 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Write-Host "Building mb_LyricsSyncer (Release)..."
 dotnet build "$root\mb_LyricsSyncer.csproj" -c Release
 
+Write-Host "Building LyricsSyncer.WhisperWorker (Release x64)..."
+dotnet build "$root\worker\LyricsSyncer.WhisperWorker.csproj" -c Release
+
 Write-Host "Running unit tests..."
 dotnet run --project "$root\tests\LrcSyncTests.csproj" -c Release
 
@@ -16,8 +19,14 @@ $dest = Join-Path $destDir "mb_LyricsSyncer.dll"
 
 try {
     Copy-Item "$root\bin\Release\net48\mb_LyricsSyncer.dll" $dest -Force
-    Write-Host "Deployed to $dest"
+    Write-Host "Deployed plugin to $dest"
 } catch {
     Write-Warning "Could not overwrite $dest (is MusicBee running?). Close MusicBee and re-run deploy.ps1."
     exit 1
 }
+
+$workerSrc = "$root\worker\bin\Release\net10.0-windows"
+$workerDst = Join-Path $destDir "LyricsSyncerWorker"
+New-Item -ItemType Directory -Force -Path $workerDst | Out-Null
+Copy-Item "$workerSrc\*" $workerDst -Recurse -Force
+Write-Host "Deployed Whisper worker to $workerDst"
