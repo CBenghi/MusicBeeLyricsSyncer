@@ -28,18 +28,22 @@ namespace LyricsSyncer.WhisperWorker
             string language = "auto";
             string promptText = null;
             string rangesArg = null;
+            bool useDtw = true;
 
-            for (int i = 1; i < args.Length - 1; i++)
+            for (int i = 1; i < args.Length; i++)
             {
-                if (args[i] == "--model") modelName = args[i + 1].ToLowerInvariant();
-                else if (args[i] == "--lang") language = args[i + 1].ToLowerInvariant();
+                if (args[i] == "--dtw") { useDtw = true; continue; }
+                if (args[i] == "--no-dtw") { useDtw = false; continue; }
+                if (i + 1 >= args.Length) break;
+                if (args[i] == "--model") modelName = args[++i].ToLowerInvariant();
+                else if (args[i] == "--lang") language = args[++i].ToLowerInvariant();
                 else if (args[i] == "--prompt-file" && File.Exists(args[i + 1]))
                 {
-                    promptText = File.ReadAllText(args[i + 1], Encoding.UTF8);
+                    promptText = File.ReadAllText(args[++i], Encoding.UTF8);
                 }
                 else if (args[i] == "--ranges")
                 {
-                    rangesArg = args[i + 1];
+                    rangesArg = args[++i];
                 }
             }
 
@@ -64,10 +68,20 @@ namespace LyricsSyncer.WhisperWorker
                 var rawSlices = ParseAndMergeRanges(rangesArg, totalDurationMs);
                 var chunks = SplitIntoChunks(rawSlices);
 
-                Console.WriteLine("PROGRESS 15 Loading Whisper model...");
+                Console.WriteLine(useDtw ? "PROGRESS 15 Loading Whisper model (DTW)..." : "PROGRESS 15 Loading Whisper model...");
                 int threads = Math.Max(1, Math.Min(8, Environment.ProcessorCount));
 
-                using var factory = WhisperFactory.FromPath(modelPath);
+                var factoryOptions = new WhisperFactoryOptions
+                {
+                    UseGpu = false,
+                    UseDtwTimeStamps = useDtw,
+                    HeadsPreset = useDtw
+                        ? (modelName == "small" ? WhisperAlignmentHeadsPreset.Small
+                           : modelName == "tiny" ? WhisperAlignmentHeadsPreset.Tiny
+                           : WhisperAlignmentHeadsPreset.Base)
+                        : WhisperAlignmentHeadsPreset.None
+                };
+                using var factory = WhisperFactory.FromPath(modelPath, factoryOptions);
 
                 long totalSliceMs = chunks.Sum(c => (long)(c.SliceEndMs - c.SliceStartMs));
                 if (totalSliceMs <= 0) totalSliceMs = totalDurationMs;
@@ -97,13 +111,13 @@ namespace LyricsSyncer.WhisperWorker
                     }
 
                     long capturedCompleted = completedMs;
-                    var sliceWords = await RunSliceAsync(factory, slicePcm, sliceStartMs, sliceDurMs, totalSliceMs, capturedCompleted, threads, language, promptText, relaxedThresholds: false);
+                    var sliceWords = await RunSliceAsync(factory, slicePcm, sliceStartMs, sliceDurMs, totalSliceMs, capturedCompleted, threads, language, promptText, relaxedThresholds: false, useDtw: useDtw);
 
                     // If Whisper's default no-speech filter suppressed a loud or quiet vocal chunk, retry this chunk with relaxed thresholds.
                     int minExpectedWords = Math.Max(2, sliceDurMs / 10000);
                     if (sliceWords.Count < minExpectedWords)
                     {
-                        var relaxedWords = await RunSliceAsync(factory, slicePcm, sliceStartMs, sliceDurMs, totalSliceMs, capturedCompleted, threads, language, promptText, relaxedThresholds: true);
+                        var relaxedWords = await RunSliceAsync(factory, slicePcm, sliceStartMs, sliceDurMs, totalSliceMs, capturedCompleted, threads, language, promptText, relaxedThresholds: true, useDtw: useDtw);
                         if (relaxedWords.Count > sliceWords.Count)
                         {
                             sliceWords = relaxedWords;
@@ -144,7 +158,8 @@ namespace LyricsSyncer.WhisperWorker
             int threads,
             string language,
             string promptText,
-            bool relaxedThresholds)
+            bool relaxedThresholds,
+            bool useDtw)
         {
             var collected = new List<Tuple<int, int, string>>();
             var builder = factory.CreateBuilder()
@@ -179,7 +194,7 @@ namespace LyricsSyncer.WhisperWorker
             using var processor = builder.Build();
             await foreach (var segment in processor.ProcessAsync(slicePcm))
             {
-                collected.AddRange(ExtractTimedWordsFromSegment(segment, sliceStartMs));
+                collected.AddRange(ExtractTimedWordsFromSegment(segment, sliceStartMs, useDtw));
             }
             return collected;
         }
@@ -355,7 +370,7 @@ namespace LyricsSyncer.WhisperWorker
             return modelPath;
         }
 
-        private static List<Tuple<int, int, string>> ExtractTimedWordsFromSegment(SegmentData segment, int offsetMs)
+        private static List<Tuple<int, int, string>> ExtractTimedWordsFromSegment(SegmentData segment, int offsetMs, bool useDtw)
         {
             var result = new List<Tuple<int, int, string>>();
             if (segment == null || string.IsNullOrWhiteSpace(segment.Text))
@@ -363,6 +378,21 @@ namespace LyricsSyncer.WhisperWorker
 
             int segStart = offsetMs + Math.Max(0, (int)Math.Round(segment.Start.TotalMilliseconds));
             int segEnd = offsetMs + Math.Max((int)Math.Round(segment.Start.TotalMilliseconds) + 40, (int)Math.Round(segment.End.TotalMilliseconds));
+
+            if (useDtw && segment.Tokens != null && segment.Tokens.Length > 0)
+            {
+                // Whisper.net exposes DTW timestamps in centiseconds (10ms ticks) on WhisperToken.DtwTimestamp
+                var dtwTimes = new List<int>();
+                foreach (var t in segment.Tokens)
+                {
+                    if (t.DtwTimestamp > 0) dtwTimes.Add(offsetMs + (int)(t.DtwTimestamp * 10));
+                }
+                if (dtwTimes.Count > 0)
+                {
+                    segStart = dtwTimes[0];
+                    segEnd = Math.Max(segStart + 80, dtwTimes[dtwTimes.Count - 1]);
+                }
+            }
 
             var rawWords = segment.Text
                 .Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
