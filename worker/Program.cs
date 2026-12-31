@@ -63,7 +63,7 @@ namespace LyricsSyncer.WhisperWorker
                 int totalDurationMs = (int)Math.Round(pcm.Length / 16.0);
                 var slices = ParseAndMergeRanges(rangesArg, totalDurationMs);
 
-                Console.WriteLine("PROGRESS 15 Loading Whisper model...");
+                Console.WriteLine("PROGRESS 15 Loading Whisper model (DTW enabled)...");
                 int threads = Math.Max(1, Math.Min(8, Environment.ProcessorCount));
 
                 using var factory = WhisperFactory.FromPath(modelPath);
@@ -96,42 +96,24 @@ namespace LyricsSyncer.WhisperWorker
                     }
 
                     long capturedCompleted = completedMs;
-                    var builder = factory.CreateBuilder()
-                        .WithThreads(threads)
-                        .WithTokenTimestamps()
-                        .WithMaxSegmentLength(1)
-                        .SplitOnWord()
-                        .WithNoSpeechThreshold(0.95f)
-                        .WithLogProbThreshold(-2.0f)
-                        .WithProgressHandler(pct =>
-                        {
-                            double doneFraction = (capturedCompleted + sliceDurMs * (pct / 100.0)) / totalSliceMs;
-                            int overall = 15 + (int)Math.Round(doneFraction * 84.0);
-                            Console.WriteLine($"PROGRESS {Math.Min(99, overall)} AI aligning vocals... {(int)Math.Round(doneFraction * 100.0)}%");
-                        });
+                    var sliceWords = await RunSliceAsync(factory, slicePcm, sliceStartMs, sliceDurMs, totalSliceMs, capturedCompleted, threads, language, promptText, relaxedThresholds: false);
 
-                    if (!string.IsNullOrWhiteSpace(promptText))
+                    // If Whisper's default no-speech filter suppressed a loud rock mix (< 1 word per 12s), retry with relaxed thresholds.
+                    int minExpectedWords = Math.Max(2, sliceDurMs / 12000);
+                    if (sliceWords.Count < minExpectedWords)
                     {
-                        string cleanPrompt = promptText.Replace('\r', ' ').Replace('\n', ' ').Trim();
-                        if (cleanPrompt.Length > 220) cleanPrompt = cleanPrompt.Substring(0, 220);
-                        builder.WithPrompt(cleanPrompt);
+                        Console.WriteLine($"PROGRESS {Math.Min(99, 15 + (int)Math.Round((capturedCompleted / (double)totalSliceMs) * 84.0))} Loud mix detected — retrying with relaxed vocal threshold...");
+                        var relaxedWords = await RunSliceAsync(factory, slicePcm, sliceStartMs, sliceDurMs, totalSliceMs, capturedCompleted, threads, language, promptText, relaxedThresholds: true);
+                        if (relaxedWords.Count > sliceWords.Count)
+                        {
+                            sliceWords = relaxedWords;
+                        }
                     }
 
-                    if (language == "auto")
-                        builder.WithLanguageDetection();
-                    else
-                        builder.WithLanguage(language);
-
-                    using var processor = builder.Build();
-
-                    await foreach (var segment in processor.ProcessAsync(slicePcm))
+                    foreach (var w in sliceWords)
                     {
-                        var words = ExtractTimedWordsFromSegment(segment, sliceStartMs);
-                        foreach (var w in words)
-                        {
-                            Console.WriteLine($"WORD {w.Item1}\t{w.Item2}\t{w.Item3}");
-                            wordCount++;
-                        }
+                        Console.WriteLine($"WORD {w.Item1}\t{w.Item2}\t{w.Item3}");
+                        wordCount++;
                     }
 
                     completedMs += sliceDurMs;
@@ -146,6 +128,56 @@ namespace LyricsSyncer.WhisperWorker
                 Console.WriteLine($"ERROR {ex.Message.Replace('\r', ' ').Replace('\n', ' ')}");
                 return 1;
             }
+        }
+
+        private static async Task<List<Tuple<int, int, string>>> RunSliceAsync(
+            WhisperFactory factory,
+            float[] slicePcm,
+            int sliceStartMs,
+            int sliceDurMs,
+            long totalSliceMs,
+            long capturedCompleted,
+            int threads,
+            string language,
+            string promptText,
+            bool relaxedThresholds)
+        {
+            var collected = new List<Tuple<int, int, string>>();
+            var builder = factory.CreateBuilder()
+                .WithThreads(threads)
+                .WithTokenTimestamps()
+                .WithMaxSegmentLength(1)
+                .SplitOnWord()
+                .WithProgressHandler(pct =>
+                {
+                    double doneFraction = (capturedCompleted + sliceDurMs * (pct / 100.0)) / totalSliceMs;
+                    int overall = 15 + (int)Math.Round(doneFraction * 84.0);
+                    Console.WriteLine($"PROGRESS {Math.Min(99, overall)} AI aligning vocals... {(int)Math.Round(doneFraction * 100.0)}%");
+                });
+
+            if (relaxedThresholds)
+            {
+                builder.WithNoSpeechThreshold(0.92f).WithLogProbThreshold(-1.8f);
+            }
+
+            if (!string.IsNullOrWhiteSpace(promptText))
+            {
+                string cleanPrompt = promptText.Replace('\r', ' ').Replace('\n', ' ').Trim();
+                if (cleanPrompt.Length > 220) cleanPrompt = cleanPrompt.Substring(0, 220);
+                builder.WithPrompt(cleanPrompt);
+            }
+
+            if (language == "auto")
+                builder.WithLanguageDetection();
+            else
+                builder.WithLanguage(language);
+
+            using var processor = builder.Build();
+            await foreach (var segment in processor.ProcessAsync(slicePcm))
+            {
+                collected.AddRange(ExtractTimedWordsFromSegment(segment, sliceStartMs));
+            }
+            return collected;
         }
 
         private static List<Tuple<int, int>> ParseAndMergeRanges(string rangesArg, int totalDurationMs)
