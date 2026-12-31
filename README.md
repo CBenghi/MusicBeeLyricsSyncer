@@ -39,6 +39,10 @@ The compiled plugin DLL is output to `bin\Release\net48\mb_LyricsSyncer.dll`.
 
 - [MusicBee](https://getmusicbee.com/) by Steven Mayall — `MusicBeeInterface.cs` is provided as part of the official MusicBee Plugin SDK.
 
+## Technical Notes
+
+- See [SYNC_ANALYSIS.md](SYNC_ANALYSIS.md) for a detailed explanation of the audio decoding, beat detection, and waveform auto-syncing logic.
+
 ## License
 
 This project's plugin code is licensed under the [MIT License](LICENSE). `MusicBeeInterface.cs` remains the work of Steven Mayall / the MusicBee Plugin SDK.
