@@ -2725,6 +2725,19 @@ namespace MusicBeePlugin
             SetStatus($"Whisper AI synced {res.TotalSynced} line(s) ({res.MatchedLines} matched, {res.InterpolatedLines} interpolated){cacheTag}. Hover Time for details.");
         }
 
+        private bool HasUntimedNonEmptyLine(int fromInclusive, int toExclusive)
+        {
+            for (int i = Math.Max(0, fromInclusive); i < Math.Min(_doc.Lines.Count, toExclusive); i++)
+            {
+                if (!string.IsNullOrWhiteSpace(_doc.Lines[i].Text) &&
+                    (!_doc.Lines[i].TimestampMs.HasValue || _doc.Lines[i].IsAutoTimed))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         private string BuildUntimedRangesArg(int durMs, out long totalUntimedMs)
         {
             totalUntimedMs = 0;
@@ -2739,7 +2752,7 @@ namespace MusicBeePlugin
 
             var parts = new List<string>();
             int first = anchors[0];
-            if (first > 0)
+            if (first > 0 && HasUntimedNonEmptyLine(0, first))
             {
                 int endMs = _doc.Lines[first].TimestampMs.Value;
                 if (endMs > 500)
@@ -2753,7 +2766,7 @@ namespace MusicBeePlugin
             {
                 int sIdx = anchors[a];
                 int eIdx = anchors[a + 1];
-                if (eIdx - sIdx >= 2)
+                if (eIdx - sIdx >= 2 && HasUntimedNonEmptyLine(sIdx + 1, eIdx))
                 {
                     int sMs = _doc.Lines[sIdx].TimestampMs.Value;
                     int eMs = _doc.Lines[eIdx].TimestampMs.Value;
@@ -2766,7 +2779,7 @@ namespace MusicBeePlugin
             }
 
             int last = anchors[anchors.Count - 1];
-            if (last < _doc.Lines.Count - 1)
+            if (last < _doc.Lines.Count - 1 && HasUntimedNonEmptyLine(last + 1, _doc.Lines.Count))
             {
                 int sMs = _doc.Lines[last].TimestampMs.Value;
                 if (durMs > sMs + 500)
