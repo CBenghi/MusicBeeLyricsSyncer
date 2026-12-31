@@ -223,7 +223,7 @@ namespace MusicBeePlugin
                                 list = new List<Tuple<int, int, int, string>>();
                                 lineMatches[li] = list;
                             }
-                            list.Add(Tuple.Create(lyricTokens[ci - 1].WordIndexInLine, rec[cj - 1].StartMs, lw.Length, rec[cj - 1].Word));
+                            list.Add(Tuple.Create(lyricTokens[ci - 1].WordIndexInLine, GetEffectiveWordStartMs(rec[cj - 1]), lw.Length, rec[cj - 1].Word));
                         }
                         ci--;
                         cj--;
@@ -413,6 +413,21 @@ namespace MusicBeePlugin
                 if (!string.IsNullOrEmpty(norm)) words.Add(norm);
             }
             return words;
+        }
+
+        /// <summary>
+        /// Trims leading silence/instrumental pause that whisper.cpp often packs onto the start of
+        /// the first word after a gap, anchoring unrealistically long words backward from EndMs.
+        /// </summary>
+        private static int GetEffectiveWordStartMs(TimedWord w)
+        {
+            int dur = w.EndMs - w.StartMs;
+            int maxExpectedWordMs = Math.Min(1200, 300 + w.Word.Length * 85);
+            if (dur > maxExpectedWordMs)
+            {
+                return Math.Max(w.StartMs, w.EndMs - maxExpectedWordMs);
+            }
+            return w.StartMs;
         }
 
         private static string NormalizeWord(string word)

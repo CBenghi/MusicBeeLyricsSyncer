@@ -408,6 +408,18 @@ namespace LrcSyncTests
             AssertEqual(true, doc.Lines[0].IsAutoTimed, "Marked auto-timed");
             if (doc.Lines[0].AutoMatchedWordIndices == null || !doc.Lines[0].AutoMatchedWordIndices.Contains(3))
                 throw new Exception("Expected matched word index 3 ('prayer') to be tracked on line 0");
+
+            // Verify leading-pause trimming on pause-stretched verse-opening word (e.g. 28880..32480 -> ~31415)
+            var pauseDoc = LrcDocument.Parse("imputati\nmetteteci Dio");
+            var pauseWords = new[]
+            {
+                new TimedWord("imputati", 25680, 28880),
+                new TimedWord("metteteci", 28880, 32480),
+                new TimedWord("dio", 32480, 33720)
+            };
+            WordToLineAligner.Align(pauseDoc, pauseWords, 40000);
+            if (pauseDoc.Lines[1].TimestampMs < 31000 || pauseDoc.Lines[1].TimestampMs > 32200)
+                throw new Exception($"Expected leading pause to be trimmed (~31415ms), got {pauseDoc.Lines[1].TimestampMs}");
         }
 
         private static void TestUndoRedo()
