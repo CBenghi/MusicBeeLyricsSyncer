@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -44,6 +45,11 @@ namespace MusicBeePlugin
         private List<int> _pendingMultiShiftSelection;
         private int _deselectDisplayRowIndex = -1;
 
+        // Beat detection state (off by default)
+        private BeatTrackResult _beats = BeatTrackResult.Empty;
+        private string _beatsFileUrl;
+        private int _beatRetryCountdown;
+
         // Loop selection state
         private bool _loopEnabled;
         private int _loopStartMs;
@@ -63,6 +69,7 @@ namespace MusicBeePlugin
         private readonly Button _btnPlayPause;
         private readonly CheckBox _chkTapMode;
         private readonly CheckBox _chkAutoFollow;
+        private readonly CheckBox _chkShowBeats;
         private readonly CheckBox _chkLoopSelection;
         private readonly NumericUpDown _numReactionOffset;
         private readonly DataGridView _grid;
@@ -279,9 +286,23 @@ namespace MusicBeePlugin
                 MinimumSize = new Size(0, ToolbarControlHeight),
                 TextAlign = ContentAlignment.MiddleLeft,
                 ForeColor = _fgColor,
-                Margin = new Padding(2, 2, 6, 2)
+                Margin = new Padding(2, 2, 4, 2)
             };
             _syncBar.Controls.Add(_chkAutoFollow);
+
+            _chkShowBeats = new CheckBox
+            {
+                Text = "Beats",
+                Checked = false, // Off by default
+                AutoSize = true,
+                MinimumSize = new Size(0, ToolbarControlHeight),
+                TextAlign = ContentAlignment.MiddleLeft,
+                ForeColor = _fgColor,
+                Margin = new Padding(2, 2, 6, 2)
+            };
+            _toolTip.SetToolTip(_chkShowBeats, "Show detected beat markers as vertical bars behind timed lyrics");
+            _chkShowBeats.CheckedChanged += (s, e) => OnShowBeatsChanged();
+            _syncBar.Controls.Add(_chkShowBeats);
 
             _syncBar.Controls.Add(MakeButton("⇿ Len", "Distribute intermediate timestamps between first & last selected lines proportionally by text length", (s, e) => DistributeSelection(proportional: true)));
             _syncBar.Controls.Add(MakeButton("⇿ Even", "Distribute intermediate timestamps evenly between first & last selected lines", (s, e) => DistributeSelection(proportional: false)));
@@ -820,10 +841,17 @@ namespace MusicBeePlugin
                 _isDirty = false;
                 _history.Clear();
                 _lastHighlightedRow = -1;
+                _beats = BeatTrackResult.Empty;
+                _beatsFileUrl = null;
+                _beatRetryCountdown = 0;
                 _chkLoopSelection.Checked = false;
                 UpdateTrackLabel();
                 SetEditMode(!_doc.HasTimedLyrics);
                 RefreshGrid(selectRow: _doc.Lines.Count > 0 ? 0 : -1);
+                if (_chkShowBeats.Checked)
+                {
+                    EnsureBeatsDetected(showStatus: false);
+                }
                 SetStatus($"Loaded {_doc.Lines.Count} line(s).");
             }
             catch (Exception ex)
@@ -996,6 +1024,16 @@ namespace MusicBeePlugin
                 _currentDurMs = dur;
                 _clockLabel.Text = $"{LrcDocument.FormatClock(pos)} / {LrcDocument.FormatClock(dur)}";
 
+                // Retry beat detection briefly if enabled and MusicBee hasn't finished building the sound graph yet
+                if (_chkShowBeats.Checked && !_beats.HasBeats && _beatRetryCountdown > 0)
+                {
+                    _beatRetryCountdown--;
+                    if (_beatRetryCountdown % 10 == 0)
+                    {
+                        EnsureBeatsDetected(showStatus: false);
+                    }
+                }
+
                 // Loop selection
                 if (_loopEnabled && state == Plugin.PlayState.Playing && _loopEndMs > _loopStartMs)
                 {
@@ -1126,6 +1164,41 @@ namespace MusicBeePlugin
                 using (var barBrush = new SolidBrush(_progressBarColor))
                 {
                     e.Graphics.FillRectangle(barBrush, barRect);
+                }
+            }
+
+            // Optional beat markers: subtle vertical bars in the Lyrics column background
+            if (e.ColumnIndex == ColTextIdx && _chkShowBeats.Checked && _beats.HasBeats)
+            {
+                var span = _doc.GetLineTimeSpan(e.RowIndex, _currentDurMs);
+                if (span != null && span.Item2 > span.Item1)
+                {
+                    _beats.GetBeatRangeIndices(span.Item1, span.Item2, out int bStart, out int bEnd);
+                    if (bEnd > bStart)
+                    {
+                        double spanMs = span.Item2 - span.Item1;
+                        Color minorColor = isSelected
+                            ? Color.FromArgb(65, Color.White)
+                            : Color.FromArgb(42, _fgColor);
+                        Color majorColor = isSelected
+                            ? Color.FromArgb(115, Color.White)
+                            : Color.FromArgb(80, _fgColor);
+
+                        using (var minorPen = new Pen(minorColor, 1f))
+                        using (var majorPen = new Pen(majorColor, 1f))
+                        {
+                            for (int b = bStart; b < bEnd; b++)
+                            {
+                                double frac = (_beats.BeatsMs[b] - span.Item1) / spanMs;
+                                int x = e.CellBounds.Left + (int)Math.Round(e.CellBounds.Width * frac);
+                                if (x > e.CellBounds.Left && x < e.CellBounds.Right - 1)
+                                {
+                                    var pen = (b % 4 == 0) ? majorPen : minorPen;
+                                    e.Graphics.DrawLine(pen, x, e.CellBounds.Top + 1, x, e.CellBounds.Bottom - 2);
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1925,6 +1998,84 @@ namespace MusicBeePlugin
             }
             result.Sort();
             return result;
+        }
+
+        private void OnShowBeatsChanged()
+        {
+            if (!_chkShowBeats.Checked)
+            {
+                _beatRetryCountdown = 0;
+                _grid.Invalidate();
+                SetStatus("Beat markers hidden.");
+                return;
+            }
+
+            EnsureBeatsDetected(showStatus: true);
+        }
+
+        private void EnsureBeatsDetected(bool showStatus)
+        {
+            if (string.IsNullOrEmpty(_currentFileUrl) || !IsEditingNowPlayingTrack())
+            {
+                if (showStatus) SetStatus("Play the track to detect beats.");
+                return;
+            }
+
+            if (string.Equals(_beatsFileUrl, _currentFileUrl, StringComparison.OrdinalIgnoreCase) && _beats.HasBeats)
+            {
+                _grid.Invalidate();
+                if (showStatus)
+                    SetStatus($"Beats ON (~{_beats.EstimatedBpm:0.#} BPM, {_beats.BeatsMs.Count} beats).");
+                return;
+            }
+
+            try
+            {
+                int dur = _mbApi.NowPlaying_GetDuration();
+                if (dur <= 2000)
+                {
+                    _beatRetryCountdown = 100;
+                    return;
+                }
+
+                double? bpmHint = null;
+                string bpmTag = _mbApi.NowPlaying_GetFileTag(Plugin.MetaDataType.BeatsPerMin);
+                if (!string.IsNullOrWhiteSpace(bpmTag) &&
+                    double.TryParse(bpmTag.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double parsedBpm) &&
+                    parsedBpm >= 40.0 && parsedBpm <= 240.0)
+                {
+                    bpmHint = parsedBpm;
+                }
+
+                float[] graph = new float[4096];
+                bool gotGraph = _mbApi.NowPlaying_GetSoundGraph != null && _mbApi.NowPlaying_GetSoundGraph(graph);
+                var result = gotGraph
+                    ? BeatDetector.DetectFromSoundGraph(graph, dur, bpmHint)
+                    : BeatDetector.BuildFallbackFromBpmTag(dur, bpmHint);
+
+                if (result.HasBeats)
+                {
+                    _beats = result;
+                    _beatsFileUrl = _currentFileUrl;
+                    _beatRetryCountdown = 0;
+                    _grid.Invalidate();
+                    if (showStatus)
+                    {
+                        string src = result.FromBpmTagFallback ? "BPM tag" : "waveform";
+                        SetStatus($"Beats ON (~{result.EstimatedBpm:0.#} BPM from {src}, {result.BeatsMs.Count} beats).");
+                    }
+                }
+                else
+                {
+                    _beatRetryCountdown = 100;
+                    if (showStatus)
+                        SetStatus("Waiting for MusicBee waveform to detect beats...");
+                }
+            }
+            catch (Exception ex)
+            {
+                if (showStatus) SetStatus("Beat detection failed: " + ex.Message);
+            }
         }
 
         private void SetStatus(string message)

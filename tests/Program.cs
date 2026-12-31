@@ -24,6 +24,7 @@ namespace LrcSyncTests
             Test("GetLineProgress computes elapsed fraction", TestLineProgress);
             Test("GetSelectionLoopRange spans full selected block", TestSelectionLoopRange);
             Test("GoogleLyricsConverter extracts and decodes Google HTML lyrics", TestGoogleLyricsConverter);
+            Test("BeatDetector detects 120 BPM pulse train and range queries", TestBeatDetector);
             Test("Undo and Redo history", TestUndoRedo);
 
             Console.WriteLine($"\nResults: {_passed} passed, {_failed} failed.");
@@ -197,6 +198,31 @@ namespace LrcSyncTests
 
             bool notGoogle = GoogleLyricsConverter.TryExtractFromHtml("<html><body>Normal page</body></html>", out _);
             AssertEqual(false, notGoogle, "Non-Google HTML ignored");
+        }
+
+        private static void TestBeatDetector()
+        {
+            // Synthetic 60-second track at 120 BPM (beat every 500ms), 2048 soundGraph bins (~29.3ms/bin)
+            int durationMs = 60000;
+            int n = 2048;
+            var graph = new float[n];
+            double binMs = (double)durationMs / n;
+            for (int i = 0; i < n; i++)
+            {
+                double t = i * binMs;
+                double phase = t % 500.0;
+                graph[i] = phase < 60.0 ? 1.0f : 0.15f;
+            }
+
+            var res = BeatDetector.DetectFromSoundGraph(graph, durationMs);
+            if (!res.HasBeats) throw new Exception("Expected beats to be detected");
+            if (Math.Abs(res.EstimatedBpm - 120.0) > 6.0)
+                throw new Exception($"Expected ~120 BPM, got {res.EstimatedBpm}");
+
+            res.GetBeatRangeIndices(10000, 12000, out int s, out int e);
+            int inTwoSec = e - s;
+            if (inTwoSec < 3 || inTwoSec > 5)
+                throw new Exception($"Expected 3-5 beats in 2s window at 120 BPM, got {inTwoSec}");
         }
 
         private static void TestUndoRedo()

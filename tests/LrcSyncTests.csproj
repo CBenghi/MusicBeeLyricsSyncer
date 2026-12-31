@@ -9,5 +9,6 @@
     <Compile Include="Program.cs" />
     <Compile Include="..\LrcDocument.cs" Link="LrcDocument.cs" />
     <Compile Include="..\GoogleLyricsConverter.cs" Link="GoogleLyricsConverter.cs" />
+    <Compile Include="..\BeatDetector.cs" Link="BeatDetector.cs" />
   </ItemGroup>
 </Project>
