@@ -313,7 +313,8 @@ namespace MusicBeePlugin
             _syncBar.Controls.Add(MakeButton("⇿ Len", "Distribute intermediate timestamps between first & last selected lines proportionally by text length", (s, e) => DistributeSelection(proportional: true)));
             _syncBar.Controls.Add(MakeButton("⇿ Even", "Distribute intermediate timestamps evenly between first & last selected lines", (s, e) => DistributeSelection(proportional: false)));
             _syncBar.Controls.Add(MakeButton("⇿ Gaps", "Interpolate all untimed gaps between timed anchors across the whole song", (s, e) => FillAllGaps()));
-            _syncBar.Controls.Add(MakeButton("⚡ Auto", "Rough waveform auto-sync for untimed lines using vocal-band energy & beats (preserves existing anchors; Ctrl+Z to undo)", (s, e) => StartWaveformAutoSync()));
+            _syncBar.Controls.Add(MakeButton("⚡ Auto", "Rough waveform auto-sync for untimed lines using vocal-band energy & beats (preserves confirmed anchors; Ctrl+Z to undo)", (s, e) => StartWaveformAutoSync()));
+            _syncBar.Controls.Add(MakeButton("✕ Auto", "Clear all unconfirmed auto-synced timestamps (keeps confirmed anchors; Ctrl+Z to undo)", (s, e) => ClearAutoTimings()));
 
             // Row 3: Lyrics DataGridView
             _grid = new DataGridView
@@ -2340,6 +2341,35 @@ namespace MusicBeePlugin
                 }
                 catch { }
             }, ct);
+        }
+
+        private void ClearAutoTimings()
+        {
+            int count = 0;
+            for (int i = 0; i < _doc.Lines.Count; i++)
+            {
+                if (_doc.Lines[i].IsAutoTimed) count++;
+            }
+
+            if (count == 0)
+            {
+                SetStatus("No auto-timed lines to clear.");
+                return;
+            }
+
+            _history.PushSnapshot(_doc);
+            for (int i = 0; i < _doc.Lines.Count; i++)
+            {
+                if (_doc.Lines[i].IsAutoTimed)
+                {
+                    _doc.Lines[i].TimestampMs = null;
+                    _doc.Lines[i].IsAutoTimed = false;
+                }
+            }
+
+            MarkDirty();
+            RefreshGrid(GetPrimarySelectedRow());
+            SetStatus($"Cleared {count} auto-timed line(s) (confirmed anchors kept).");
         }
 
         private void ApplyWaveformAutoSync(AudioAnalysisData analysis, bool clearExisting)
