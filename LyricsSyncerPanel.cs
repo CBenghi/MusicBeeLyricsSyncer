@@ -2379,20 +2379,42 @@ namespace MusicBeePlugin
             {
                 var words = new List<TimedWord>();
                 string workerError = null;
+                var stderrBuf = new StringBuilder();
+                int exitCode = 0;
 
                 try
                 {
                     var psi = new ProcessStartInfo(workerExe, $"\"{targetUrl}\" --model {modelName}")
                     {
+                        WorkingDirectory = Path.GetDirectoryName(workerExe) ?? string.Empty,
                         UseShellExecute = false,
                         RedirectStandardOutput = true,
                         RedirectStandardError = true,
                         CreateNoWindow = true,
-                        StandardOutputEncoding = Encoding.UTF8
+                        StandardOutputEncoding = Encoding.UTF8,
+                        StandardErrorEncoding = Encoding.UTF8
                     };
+
+                    string prog64 = Environment.GetEnvironmentVariable("ProgramW6432") ?? @"C:\Program Files";
+                    string dotnet64 = Path.Combine(prog64, "dotnet");
+                    if (Directory.Exists(dotnet64))
+                    {
+                        psi.EnvironmentVariables["DOTNET_ROOT"] = dotnet64;
+                    }
 
                     var proc = Process.Start(psi);
                     _activeWorkerProcess = proc;
+                    proc.ErrorDataReceived += (s, ev) =>
+                    {
+                        if (!string.IsNullOrEmpty(ev.Data))
+                        {
+                            lock (stderrBuf)
+                            {
+                                if (stderrBuf.Length < 1000) stderrBuf.AppendLine(ev.Data);
+                            }
+                        }
+                    };
+                    proc.BeginErrorReadLine();
 
                     string line;
                     while ((line = proc.StandardOutput.ReadLine()) != null)
@@ -2437,6 +2459,7 @@ namespace MusicBeePlugin
                     if (!ct.IsCancellationRequested)
                     {
                         proc.WaitForExit();
+                        exitCode = proc.ExitCode;
                     }
                     else
                     {
@@ -2446,6 +2469,15 @@ namespace MusicBeePlugin
                     if (_activeWorkerProcess == proc)
                         _activeWorkerProcess = null;
                     proc.Dispose();
+
+                    if (string.IsNullOrEmpty(workerError) && (exitCode != 0 || (words.Count == 0 && stderrBuf.Length > 0)))
+                    {
+                        string errText;
+                        lock (stderrBuf) { errText = stderrBuf.ToString().Trim(); }
+                        workerError = string.IsNullOrEmpty(errText)
+                            ? $"Worker exited with code {exitCode}."
+                            : errText.Replace("\r\n", " | ").Replace("\n", " | ");
+                    }
                 }
                 catch (Exception ex)
                 {

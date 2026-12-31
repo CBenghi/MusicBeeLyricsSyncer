@@ -94,10 +94,13 @@ namespace LyricsSyncer.WhisperWorker
 
         private static async Task<string> EnsureModelAsync(string modelName)
         {
-            string modelsDir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "MusicBeeLyricsSyncer",
-                "models");
+            // Prefer the real (non-MSIX-virtualized) LocalAppData path when available so Store apps reuse cached models.
+            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string realLocalAppData = !string.IsNullOrEmpty(userProfile)
+                ? Path.Combine(userProfile, "AppData", "Local")
+                : Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+
+            string modelsDir = Path.Combine(realLocalAppData, "MusicBeeLyricsSyncer", "models");
             Directory.CreateDirectory(modelsDir);
 
             GgmlType ggmlType;
