@@ -305,11 +305,12 @@ namespace MusicBeePlugin
                 }
             }
 
-            // Interpolate any unmatched lines smoothly between surrounding matched/anchor lines
+            // Interpolate any unmatched NON-EMPTY lines smoothly between surrounding matched/anchor lines.
+            // Blank/empty stanza-separator lines are intentionally left untimed.
             int spanStart = fromLine;
             while (spanStart <= toLine)
             {
-                if (doc.Lines[spanStart].TimestampMs.HasValue)
+                if (doc.Lines[spanStart].TimestampMs.HasValue || string.IsNullOrWhiteSpace(doc.Lines[spanStart].Text))
                 {
                     spanStart++;
                     continue;
@@ -319,30 +320,41 @@ namespace MusicBeePlugin
                 while (spanEnd + 1 <= toLine && !doc.Lines[spanEnd + 1].TimestampMs.HasValue)
                     spanEnd++;
 
+                // Trim trailing blank lines out of this interpolation span so they stay untimed
+                int effectiveEnd = spanEnd;
+                while (effectiveEnd > spanStart && string.IsNullOrWhiteSpace(doc.Lines[effectiveEnd].Text))
+                    effectiveEnd--;
+
                 int leftIdx = spanStart - 1;
+                while (leftIdx >= 0 && !doc.Lines[leftIdx].TimestampMs.HasValue) leftIdx--;
                 int rightIdx = spanEnd + 1;
+                while (rightIdx < doc.Lines.Count && !doc.Lines[rightIdx].TimestampMs.HasValue) rightIdx++;
+
                 int leftMs = (leftIdx >= 0 && doc.Lines[leftIdx].TimestampMs.HasValue)
                     ? doc.Lines[leftIdx].TimestampMs.Value + 1800
                     : minMs;
                 int rightMs = (rightIdx < doc.Lines.Count && doc.Lines[rightIdx].TimestampMs.HasValue)
                     ? doc.Lines[rightIdx].TimestampMs.Value
-                    : (maxMs > leftMs ? maxMs : leftMs + (spanEnd - spanStart + 1) * 3000);
+                    : (maxMs > leftMs ? maxMs : leftMs + (effectiveEnd - spanStart + 1) * 3000);
 
-                if (rightMs <= leftMs) rightMs = leftMs + (spanEnd - spanStart + 1) * 500;
+                if (rightMs <= leftMs) rightMs = leftMs + (effectiveEnd - spanStart + 1) * 500;
 
                 string spanDesc = (leftIdx >= 0 && rightIdx < doc.Lines.Count)
                     ? $"Interpolated between lines {leftIdx + 1} and {rightIdx + 1} (no direct AI word match)"
                     : "Interpolated (no direct AI word match)";
 
-                int count = spanEnd - spanStart + 1;
-                for (int k = 0; k < count; k++)
+                int totalSlots = effectiveEnd - spanStart + 1;
+                for (int k = 0; k < totalSlots; k++)
                 {
-                    double frac = (double)k / Math.Max(1, count);
+                    int idx = spanStart + k;
+                    if (string.IsNullOrWhiteSpace(doc.Lines[idx].Text)) continue;
+
+                    double frac = (double)k / Math.Max(1, totalSlots);
                     int interpMs = leftMs + (int)Math.Round((rightMs - leftMs) * frac);
-                    doc.Lines[spanStart + k].TimestampMs = Math.Max(0, interpMs);
-                    doc.Lines[spanStart + k].IsAutoTimed = true;
-                    doc.Lines[spanStart + k].AutoConfidence = 0f;
-                    doc.Lines[spanStart + k].AutoNote = spanDesc;
+                    doc.Lines[idx].TimestampMs = Math.Max(0, interpMs);
+                    doc.Lines[idx].IsAutoTimed = true;
+                    doc.Lines[idx].AutoConfidence = 0f;
+                    doc.Lines[idx].AutoNote = spanDesc;
                     result.InterpolatedLines++;
                 }
 

@@ -276,14 +276,18 @@ namespace MusicBeePlugin
             int spanMs = endMs - startMs;
             int segments = endIndex - startIndex;
 
+            int distributed = 0;
             if (!proportionalByLength)
             {
                 for (int i = startIndex + 1; i < endIndex; i++)
                 {
+                    if (string.IsNullOrWhiteSpace(Lines[i].Text)) continue;
                     double fraction = (double)(i - startIndex) / segments;
                     Lines[i].TimestampMs = Math.Max(0, startMs + (int)Math.Round(spanMs * fraction));
+                    Lines[i].ConfirmTiming();
+                    distributed++;
                 }
-                return segments - 1;
+                return distributed;
             }
 
             // Proportional by the length of the preceding line (how long it takes to sing line k before line k+1 starts).
@@ -301,11 +305,15 @@ namespace MusicBeePlugin
             for (int s = 0; s < segments - 1; s++)
             {
                 cumulative += weights[s];
+                int targetIdx = startIndex + s + 1;
+                if (string.IsNullOrWhiteSpace(Lines[targetIdx].Text)) continue;
                 double fraction = totalWeight > 0 ? cumulative / totalWeight : (double)(s + 1) / segments;
-                Lines[startIndex + s + 1].TimestampMs = Math.Max(0, startMs + (int)Math.Round(spanMs * fraction));
+                Lines[targetIdx].TimestampMs = Math.Max(0, startMs + (int)Math.Round(spanMs * fraction));
+                Lines[targetIdx].ConfirmTiming();
+                distributed++;
             }
 
-            return segments - 1;
+            return distributed;
         }
 
         /// <summary>

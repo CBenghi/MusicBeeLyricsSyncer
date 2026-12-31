@@ -351,7 +351,8 @@ namespace MusicBeePlugin
             for (int i = 0; i < count; i++)
             {
                 int lineIdx = fromIdx + i;
-                bool shouldStamp = (i > 0 || includeStart) && !doc.Lines[lineIdx].TimestampMs.HasValue;
+                bool isEmpty = string.IsNullOrWhiteSpace(doc.Lines[lineIdx].Text);
+                bool shouldStamp = !isEmpty && (i > 0 || includeStart) && !doc.Lines[lineIdx].TimestampMs.HasValue;
 
                 if (shouldStamp)
                 {

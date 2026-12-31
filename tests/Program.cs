@@ -338,19 +338,25 @@ namespace LrcSyncTests
                 vocal[i] = isVerse ? 0.85f : 0.03f;
             }
 
-            // Full-song auto-sync (no anchors) -> all lines marked IsAutoTimed
+            // Full-song auto-sync (no anchors) -> non-empty lines marked IsAutoTimed, blank line left untimed
             var doc = LrcDocument.Parse("Verse one line A\nVerse one line B\n\nVerse two line A\nVerse two line B");
             var res = WaveformAutoSyncer.AutoSync(doc, vocal, durationMs);
-            AssertEqual(5, res.LinesSynced, "All 5 lines synced");
+            AssertEqual(4, res.LinesSynced, "All 4 non-empty lines synced");
+            AssertEqual((int?)null, doc.Lines[2].TimestampMs, "Blank line left untimed");
             if (!doc.Lines[0].IsAutoTimed || !doc.Lines[3].IsAutoTimed)
                 throw new Exception("Expected auto-synced lines to be marked IsAutoTimed");
             if (doc.Lines[0].TimestampMs < 4500 || doc.Lines[0].TimestampMs > 6000)
                 throw new Exception($"Expected line 0 near 5000ms (after intro), got {doc.Lines[0].TimestampMs}");
-            // Monotonic timestamps
-            for (int i = 1; i < doc.Lines.Count; i++)
+            // Monotonic timestamps across timed lines
+            int prevTs = -1;
+            for (int i = 0; i < doc.Lines.Count; i++)
             {
-                if (doc.Lines[i].TimestampMs <= doc.Lines[i - 1].TimestampMs)
-                    throw new Exception($"Expected monotonic timestamps at line {i}");
+                if (doc.Lines[i].TimestampMs.HasValue)
+                {
+                    if (doc.Lines[i].TimestampMs.Value <= prevTs)
+                        throw new Exception($"Expected monotonic timestamps at line {i}");
+                    prevTs = doc.Lines[i].TimestampMs.Value;
+                }
             }
 
             // Iterative refinement: user manually fixes line 3 (becomes confirmed anchor), then runs AutoSync again
@@ -358,7 +364,8 @@ namespace LrcSyncTests
             AssertEqual(false, doc.Lines[3].IsAutoTimed, "Manually stamped line is confirmed");
             var resIter = WaveformAutoSyncer.AutoSync(doc, vocal, durationMs);
             AssertEqual(1, resIter.AnchorsPreserved, "Confirmed line preserved as anchor");
-            AssertEqual(4, resIter.LinesSynced, "Remaining 4 auto lines recomputed");
+            AssertEqual(3, resIter.LinesSynced, "Remaining 3 non-empty auto lines recomputed");
+            AssertEqual((int?)null, doc.Lines[2].TimestampMs, "Blank line still untimed");
             AssertEqual(18000, doc.Lines[3].TimestampMs, "Confirmed anchor timestamp unchanged");
             AssertEqual(false, doc.Lines[3].IsAutoTimed, "Confirmed anchor stays confirmed");
             AssertEqual(true, doc.Lines[0].IsAutoTimed, "Recomputed line stays auto-timed");
@@ -376,7 +383,7 @@ namespace LrcSyncTests
 
         private static void TestWordToLineAligner()
         {
-            var doc = LrcDocument.Parse("Livin' on a prayer\nTake my hand we'll make it\nI swear");
+            var doc = LrcDocument.Parse("Livin' on a prayer\n\nTake my hand we'll make it\nI swear");
             var words = new[]
             {
                 new TimedWord("living", 12000, 12500),
@@ -393,10 +400,11 @@ namespace LrcSyncTests
             };
 
             int synced = WordToLineAligner.Align(doc, words, 30000);
-            AssertEqual(3, synced, "All 3 lines aligned");
+            AssertEqual(3, synced, "All 3 non-empty lines aligned");
             AssertEqual(12000, doc.Lines[0].TimestampMs, "Line 0 matched");
-            AssertEqual(15500, doc.Lines[1].TimestampMs, "Line 1 matched");
-            AssertEqual(19000, doc.Lines[2].TimestampMs, "Line 2 matched");
+            AssertEqual((int?)null, doc.Lines[1].TimestampMs, "Blank line left untimed");
+            AssertEqual(15500, doc.Lines[2].TimestampMs, "Line 2 matched");
+            AssertEqual(19000, doc.Lines[3].TimestampMs, "Line 3 matched");
             AssertEqual(true, doc.Lines[0].IsAutoTimed, "Marked auto-timed");
             if (doc.Lines[0].AutoMatchedWordIndices == null || !doc.Lines[0].AutoMatchedWordIndices.Contains(3))
                 throw new Exception("Expected matched word index 3 ('prayer') to be tracked on line 0");

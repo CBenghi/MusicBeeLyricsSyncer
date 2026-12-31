@@ -2440,6 +2440,7 @@ namespace MusicBeePlugin
             bool allConfirmed = true;
             foreach (var l in _doc.Lines)
             {
+                if (string.IsNullOrWhiteSpace(l.Text)) continue;
                 if (!l.TimestampMs.HasValue || l.IsAutoTimed)
                 {
                     allConfirmed = false;
@@ -2780,6 +2781,7 @@ namespace MusicBeePlugin
             bool allConfirmed = true;
             foreach (var l in _doc.Lines)
             {
+                if (string.IsNullOrWhiteSpace(l.Text)) continue;
                 if (!l.TimestampMs.HasValue || l.IsAutoTimed)
                 {
                     allConfirmed = false;
