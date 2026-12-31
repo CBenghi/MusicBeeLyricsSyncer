@@ -61,22 +61,23 @@ namespace LyricsSyncer.WhisperWorker
                 }
 
                 int totalDurationMs = (int)Math.Round(pcm.Length / 16.0);
-                var slices = ParseAndMergeRanges(rangesArg, totalDurationMs);
+                var rawSlices = ParseAndMergeRanges(rangesArg, totalDurationMs);
+                var chunks = SplitIntoChunks(rawSlices);
 
-                Console.WriteLine("PROGRESS 15 Loading Whisper model (DTW enabled)...");
+                Console.WriteLine("PROGRESS 15 Loading Whisper model...");
                 int threads = Math.Max(1, Math.Min(8, Environment.ProcessorCount));
 
                 using var factory = WhisperFactory.FromPath(modelPath);
 
-                long totalSliceMs = slices.Sum(s => (long)(s.Item2 - s.Item1));
+                long totalSliceMs = chunks.Sum(c => (long)(c.SliceEndMs - c.SliceStartMs));
                 if (totalSliceMs <= 0) totalSliceMs = totalDurationMs;
                 long completedMs = 0;
                 int wordCount = 0;
 
-                foreach (var slice in slices)
+                foreach (var chunk in chunks)
                 {
-                    int sliceStartMs = slice.Item1;
-                    int sliceEndMs = slice.Item2;
+                    int sliceStartMs = chunk.SliceStartMs;
+                    int sliceEndMs = chunk.SliceEndMs;
                     int sliceDurMs = sliceEndMs - sliceStartMs;
                     if (sliceDurMs < 200) continue;
 
@@ -98,11 +99,10 @@ namespace LyricsSyncer.WhisperWorker
                     long capturedCompleted = completedMs;
                     var sliceWords = await RunSliceAsync(factory, slicePcm, sliceStartMs, sliceDurMs, totalSliceMs, capturedCompleted, threads, language, promptText, relaxedThresholds: false);
 
-                    // If Whisper's default no-speech filter suppressed a loud rock mix (< 1 word per 12s), retry with relaxed thresholds.
-                    int minExpectedWords = Math.Max(2, sliceDurMs / 12000);
+                    // If Whisper's default no-speech filter suppressed a loud or quiet vocal chunk, retry this chunk with relaxed thresholds.
+                    int minExpectedWords = Math.Max(2, sliceDurMs / 10000);
                     if (sliceWords.Count < minExpectedWords)
                     {
-                        Console.WriteLine($"PROGRESS {Math.Min(99, 15 + (int)Math.Round((capturedCompleted / (double)totalSliceMs) * 84.0))} Loud mix detected — retrying with relaxed vocal threshold...");
                         var relaxedWords = await RunSliceAsync(factory, slicePcm, sliceStartMs, sliceDurMs, totalSliceMs, capturedCompleted, threads, language, promptText, relaxedThresholds: true);
                         if (relaxedWords.Count > sliceWords.Count)
                         {
@@ -112,6 +112,10 @@ namespace LyricsSyncer.WhisperWorker
 
                     foreach (var w in sliceWords)
                     {
+                        int midMs = (w.Item1 + w.Item2) / 2;
+                        if (midMs < chunk.OwnedStartMs) continue;
+                        if (chunk.IsRangeEnd ? midMs > chunk.OwnedEndMs : midMs >= chunk.OwnedEndMs) continue;
+
                         Console.WriteLine($"WORD {w.Item1}\t{w.Item2}\t{w.Item3}");
                         wordCount++;
                     }
@@ -219,6 +223,71 @@ namespace LyricsSyncer.WhisperWorker
             return merged;
         }
 
+        private struct AudioChunk
+        {
+            public int SliceStartMs;
+            public int SliceEndMs;
+            public int OwnedStartMs;
+            public int OwnedEndMs;
+            public bool IsRangeEnd;
+        }
+
+        /// <summary>
+        /// Splits long audio ranges into overlapping ~25-second chunks so each chunk gets a fresh Whisper context.
+        /// This prevents long instrumental intros/solos from poisoning the decoder for the rest of the song
+        /// and keeps word-level timestamps tighter.
+        /// </summary>
+        private static List<AudioChunk> SplitIntoChunks(List<Tuple<int, int>> ranges)
+        {
+            const int maxSingleSliceMs = 28_000;
+            const int chunkLenMs = 25_000;
+            const int overlapMs = 2_000;
+            const int stepMs = chunkLenMs - overlapMs;
+            const int minTailMs = 5_000;
+
+            var result = new List<AudioChunk>();
+            foreach (var r in ranges)
+            {
+                int s = r.Item1;
+                int e = r.Item2;
+                if (e - s <= maxSingleSliceMs)
+                {
+                    result.Add(new AudioChunk
+                    {
+                        SliceStartMs = s,
+                        SliceEndMs = e,
+                        OwnedStartMs = s,
+                        OwnedEndMs = e,
+                        IsRangeEnd = true
+                    });
+                    continue;
+                }
+
+                int pos = s;
+                while (pos < e)
+                {
+                    int cEnd = Math.Min(e, pos + chunkLenMs);
+                    if (e - cEnd < minTailMs) cEnd = e;
+
+                    bool isStart = (pos == s);
+                    bool isEnd = (cEnd >= e);
+
+                    result.Add(new AudioChunk
+                    {
+                        SliceStartMs = pos,
+                        SliceEndMs = cEnd,
+                        OwnedStartMs = isStart ? s : pos + (overlapMs / 2),
+                        OwnedEndMs = isEnd ? e : cEnd - (overlapMs / 2),
+                        IsRangeEnd = isEnd
+                    });
+
+                    if (isEnd) break;
+                    pos += stepMs;
+                }
+            }
+            return result;
+        }
+
         private static async Task<string> EnsureModelAsync(string modelName)
         {
             string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -297,7 +366,7 @@ namespace LyricsSyncer.WhisperWorker
 
             var rawWords = segment.Text
                 .Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
-                .Where(w => !w.StartsWith("[") && !w.StartsWith("("))
+                .Where(w => !w.StartsWith("[") && !w.StartsWith("(") && w.Any(char.IsLetterOrDigit))
                 .ToList();
 
             if (rawWords.Count == 0) return result;

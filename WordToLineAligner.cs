@@ -312,20 +312,32 @@ namespace MusicBeePlugin
                 int rightIdx = spanEnd + 1;
                 while (rightIdx < doc.Lines.Count && !doc.Lines[rightIdx].TimestampMs.HasValue) rightIdx++;
 
-                int leftMs = (leftIdx >= 0 && doc.Lines[leftIdx].TimestampMs.HasValue)
-                    ? doc.Lines[leftIdx].TimestampMs.Value + 1800
-                    : minMs;
                 int rightMs = (rightIdx < doc.Lines.Count && doc.Lines[rightIdx].TimestampMs.HasValue)
                     ? doc.Lines[rightIdx].TimestampMs.Value
-                    : (maxMs > leftMs ? maxMs : leftMs + (effectiveEnd - spanStart + 1) * 3000);
+                    : (maxMs > minMs ? maxMs : minMs + (effectiveEnd - spanStart + 1) * 3000);
 
-                if (rightMs <= leftMs) rightMs = leftMs + (effectiveEnd - spanStart + 1) * 500;
+                int totalSlots = effectiveEnd - spanStart + 1;
+                int leftMs;
+                if (leftIdx >= 0 && doc.Lines[leftIdx].TimestampMs.HasValue)
+                {
+                    leftMs = doc.Lines[leftIdx].TimestampMs.Value + 1800;
+                }
+                else if (rightIdx < doc.Lines.Count && doc.Lines[rightIdx].TimestampMs.HasValue)
+                {
+                    // Leading unmatched lines before the first matched line: anchor backward rather than placing at 00:00.00
+                    leftMs = Math.Max(minMs, rightMs - totalSlots * 4500);
+                }
+                else
+                {
+                    leftMs = minMs;
+                }
+
+                if (rightMs <= leftMs) rightMs = leftMs + totalSlots * 500;
 
                 string spanDesc = (leftIdx >= 0 && rightIdx < doc.Lines.Count)
                     ? $"Interpolated between lines {leftIdx + 1} and {rightIdx + 1} (no direct AI word match)"
                     : "Interpolated (no direct AI word match)";
 
-                int totalSlots = effectiveEnd - spanStart + 1;
                 for (int k = 0; k < totalSlots; k++)
                 {
                     int idx = spanStart + k;
