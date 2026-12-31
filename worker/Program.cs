@@ -26,11 +26,16 @@ namespace LyricsSyncer.WhisperWorker
             string audioPath = args[0];
             string modelName = "base";
             string language = "auto";
+            string promptText = null;
 
             for (int i = 1; i < args.Length - 1; i++)
             {
                 if (args[i] == "--model") modelName = args[i + 1].ToLowerInvariant();
                 else if (args[i] == "--lang") language = args[i + 1].ToLowerInvariant();
+                else if (args[i] == "--prompt-file" && File.Exists(args[i + 1]))
+                {
+                    promptText = File.ReadAllText(args[i + 1], Encoding.UTF8);
+                }
             }
 
             try
@@ -57,11 +62,21 @@ namespace LyricsSyncer.WhisperWorker
                 var builder = factory.CreateBuilder()
                     .WithThreads(threads)
                     .WithTokenTimestamps()
+                    .WithNoSpeechThreshold(0.95f)
+                    .WithLogProbThreshold(-2.0f)
                     .WithProgressHandler(pct =>
                     {
                         int overall = 15 + (int)Math.Round(pct * 0.85);
                         Console.WriteLine($"PROGRESS {Math.Min(99, overall)} AI aligning vocals... {pct}%");
                     });
+
+                if (!string.IsNullOrWhiteSpace(promptText))
+                {
+                    // Provide the first ~220 chars of lyrics as initial prompt so Whisper locks onto the song's language & vocabulary.
+                    string cleanPrompt = promptText.Replace('\r', ' ').Replace('\n', ' ').Trim();
+                    if (cleanPrompt.Length > 220) cleanPrompt = cleanPrompt.Substring(0, 220);
+                    builder.WithPrompt(cleanPrompt);
+                }
 
                 if (language == "auto")
                     builder.WithLanguageDetection();

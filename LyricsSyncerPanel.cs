@@ -2369,6 +2369,19 @@ namespace MusicBeePlugin
             CancelBeatDetection();
             int dur = IsEditingNowPlayingTrack() ? _mbApi.NowPlaying_GetDuration() : _currentDurMs;
 
+            // Build a short lyric prompt so Whisper locks onto the song's language & vocabulary even over loud rock instrumentation.
+            var promptSb = new StringBuilder();
+            foreach (var l in _doc.Lines)
+            {
+                if (!string.IsNullOrWhiteSpace(l.Text))
+                {
+                    if (promptSb.Length > 0) promptSb.Append(' ');
+                    promptSb.Append(l.Text.Trim());
+                    if (promptSb.Length >= 240) break;
+                }
+            }
+            string promptHint = promptSb.ToString();
+
             _beatCts = new CancellationTokenSource();
             var ct = _beatCts.Token;
             _beatProgressBar.Value = 0;
@@ -2381,10 +2394,19 @@ namespace MusicBeePlugin
                 string workerError = null;
                 var stderrBuf = new StringBuilder();
                 int exitCode = 0;
+                string promptFile = null;
 
                 try
                 {
-                    var psi = new ProcessStartInfo(workerExe, $"\"{targetUrl}\" --model {modelName}")
+                    string args = $"\"{targetUrl}\" --model {modelName}";
+                    if (!string.IsNullOrWhiteSpace(promptHint))
+                    {
+                        promptFile = Path.Combine(Path.GetTempPath(), $"mb_ls_prompt_{Guid.NewGuid():N}.txt");
+                        File.WriteAllText(promptFile, promptHint, Encoding.UTF8);
+                        args += $" --prompt-file \"{promptFile}\"";
+                    }
+
+                    var psi = new ProcessStartInfo(workerExe, args)
                     {
                         WorkingDirectory = Path.GetDirectoryName(workerExe) ?? string.Empty,
                         UseShellExecute = false,
@@ -2482,6 +2504,13 @@ namespace MusicBeePlugin
                 catch (Exception ex)
                 {
                     workerError = ex.Message;
+                }
+                finally
+                {
+                    if (!string.IsNullOrEmpty(promptFile))
+                    {
+                        try { File.Delete(promptFile); } catch { }
+                    }
                 }
 
                 if (ct.IsCancellationRequested || IsDisposed) return;
