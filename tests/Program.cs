@@ -23,6 +23,7 @@ namespace LrcSyncTests
             Test("FindActiveLineIndex and FindNextTimedMs", TestActiveLineAndNext);
             Test("GetLineProgress computes elapsed fraction", TestLineProgress);
             Test("GetSelectionLoopRange spans full selected block", TestSelectionLoopRange);
+            Test("EstimateUntimedLineMs handles all four boundary cases", TestEstimateUntimedLineMs);
             Test("GoogleLyricsConverter extracts and decodes Google HTML lyrics", TestGoogleLyricsConverter);
             Test("BeatDetector detects 120 BPM pulse train and range queries", TestBeatDetector);
             Test("MediaFoundationAudioReader decodes WAV with progress and detects beats", TestMediaFoundationDecoder);
@@ -190,6 +191,37 @@ namespace LrcSyncTests
             var range2 = doc.GetSelectionLoopRange(new[] { 3 }, 60000);
             AssertEqual(28000, range2.Item1, "Last line loop start");
             AssertEqual(60000, range2.Item2, "Last line loop end");
+        }
+
+        private static void TestEstimateUntimedLineMs()
+        {
+            // Case 1: bounded on both sides
+            var bounded = LrcDocument.Parse("[00:10.00]Line A\nLine B\n[00:20.00]Line C");
+            int mid = bounded.EstimateUntimedLineMs(1, 60000);
+            if (mid < 14000 || mid > 16000)
+                throw new Exception($"Expected bounded estimate near 15000ms, got {mid}");
+
+            // Case 2: only after boundary (leading untimed)
+            var lead = LrcDocument.Parse("Intro 1\nIntro 2\n[00:20.00]Chorus");
+            int lead0 = lead.EstimateUntimedLineMs(0, 60000);
+            int lead1 = lead.EstimateUntimedLineMs(1, 60000);
+            if (!(lead0 >= 0 && lead0 < lead1 && lead1 < 20000))
+                throw new Exception($"Expected 0 <= lead0 < lead1 < 20000, got {lead0}, {lead1}");
+
+            // Case 3: only before boundary (trailing untimed)
+            var trail = LrcDocument.Parse("[00:30.00]Verse\nOutro 1\nOutro 2");
+            int trail1 = trail.EstimateUntimedLineMs(1, 60000);
+            int trail2 = trail.EstimateUntimedLineMs(2, 60000);
+            if (!(trail1 > 30000 && trail2 > trail1 && trail2 < 60000))
+                throw new Exception($"Expected 30000 < trail1 < trail2 < 60000, got {trail1}, {trail2}");
+
+            // Case 4: no timed lines at all
+            var none = LrcDocument.Parse("Line 1\nLine 2\nLine 3\nLine 4");
+            int none0 = none.EstimateUntimedLineMs(0, 40000);
+            int none2 = none.EstimateUntimedLineMs(2, 40000);
+            AssertEqual(0, none0, "First unsynced line starts at 0");
+            if (none2 < 15000 || none2 > 25000)
+                throw new Exception($"Expected middle unsynced line near 20000ms, got {none2}");
         }
 
         private static void TestGoogleLyricsConverter()

@@ -425,6 +425,78 @@ namespace MusicBeePlugin
         }
 
         /// <summary>
+        /// Estimates a reasonable seek position (in ms) for an untimed line based on the
+        /// boundary conditions of the untimed region it belongs to (prev/next timed lines and track duration).
+        /// </summary>
+        public int EstimateUntimedLineMs(int lineIndex, int trackDurationMs)
+        {
+            if (lineIndex < 0 || lineIndex >= Lines.Count) return 0;
+            if (Lines[lineIndex].TimestampMs.HasValue) return Lines[lineIndex].TimestampMs.Value;
+
+            int prevIdx = -1;
+            for (int i = lineIndex - 1; i >= 0; i--)
+            {
+                if (Lines[i].TimestampMs.HasValue) { prevIdx = i; break; }
+            }
+
+            int nextIdx = -1;
+            for (int i = lineIndex + 1; i < Lines.Count; i++)
+            {
+                if (Lines[i].TimestampMs.HasValue) { nextIdx = i; break; }
+            }
+
+            if (prevIdx >= 0 && nextIdx >= 0)
+            {
+                int prevMs = Lines[prevIdx].TimestampMs.Value;
+                int nextMs = Lines[nextIdx].TimestampMs.Value;
+                double frac = CumulativeWeightFraction(prevIdx, nextIdx, lineIndex);
+                return Math.Max(0, prevMs + (int)Math.Round((nextMs - prevMs) * frac));
+            }
+
+            if (prevIdx >= 0)
+            {
+                int prevMs = Lines[prevIdx].TimestampMs.Value;
+                int remainingLines = Lines.Count - prevIdx;
+                int defaultEnd = prevMs + remainingLines * 3200;
+                int endMs = trackDurationMs > prevMs ? Math.Min(trackDurationMs, defaultEnd) : defaultEnd;
+                double frac = CumulativeWeightFraction(prevIdx, Lines.Count, lineIndex);
+                return Math.Max(0, prevMs + (int)Math.Round((endMs - prevMs) * frac));
+            }
+
+            if (nextIdx >= 0)
+            {
+                int nextMs = Lines[nextIdx].TimestampMs.Value;
+                int startMs = Math.Max(0, nextMs - nextIdx * 3200);
+                double frac = CumulativeWeightFraction(0, nextIdx, lineIndex);
+                return Math.Max(0, startMs + (int)Math.Round((nextMs - startMs) * frac));
+            }
+
+            if (trackDurationMs > 2000 && Lines.Count > 1)
+            {
+                double frac = CumulativeWeightFraction(0, Lines.Count, lineIndex);
+                return Math.Max(0, Math.Min(trackDurationMs - 500, (int)Math.Round(trackDurationMs * frac)));
+            }
+
+            return 0;
+        }
+
+        private double CumulativeWeightFraction(int fromInclusive, int toExclusive, int targetIndex)
+        {
+            if (targetIndex <= fromInclusive) return 0.0;
+            if (targetIndex >= toExclusive) return 1.0;
+
+            double total = 0.0;
+            double beforeTarget = 0.0;
+            for (int i = fromInclusive; i < toExclusive && i < Lines.Count; i++)
+            {
+                double w = 22.0 + ComputeLineWeight(Lines[i].Text);
+                if (i < targetIndex) beforeTarget += w;
+                total += w;
+            }
+            return total > 0.0 ? beforeTarget / total : (double)(targetIndex - fromInclusive) / Math.Max(1, toExclusive - fromInclusive);
+        }
+
+        /// <summary>
         /// Returns the duration in milliseconds from this timed line until the next timed line
         /// (or until trackDurationMs for the last timed line), or null if unavailable.
         /// </summary>
