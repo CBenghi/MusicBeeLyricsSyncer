@@ -5,10 +5,26 @@ using System.Threading;
 
 namespace MusicBeePlugin
 {
+    public sealed class AudioAnalysisData
+    {
+        public float[] BassEnvelope { get; }
+        public float[] VocalEnvelope { get; }
+        public int BinMs { get; }
+        public int DurationMs { get; }
+
+        public AudioAnalysisData(float[] bassEnvelope, float[] vocalEnvelope, int binMs, int durationMs)
+        {
+            BassEnvelope = bassEnvelope;
+            VocalEnvelope = vocalEnvelope;
+            BinMs = binMs;
+            DurationMs = durationMs;
+        }
+    }
+
     /// <summary>
-    /// Decodes local audio files (MP3, M4A/AAC, FLAC, WAV, WMA, etc.) into a bass-weighted
-    /// amplitude envelope using Windows Media Foundation (zero external dependencies),
-    /// reporting progress from 0 to 100%.
+    /// Decodes local audio files (MP3, M4A/AAC, FLAC, WAV, WMA, etc.) into bass-weighted
+    /// and vocal-band (300-3400 Hz) amplitude envelopes using Windows Media Foundation
+    /// (zero external dependencies), reporting progress from 0 to 100%.
     /// </summary>
     public static class MediaFoundationAudioReader
     {
@@ -42,6 +58,19 @@ namespace MusicBeePlugin
         /// Returns null if the file cannot be decoded or is cancelled.
         /// </summary>
         public static float[] ExtractEnvelope(
+            string filePath,
+            int expectedDurationMs,
+            Action<int> reportProgressPercent,
+            CancellationToken cancellationToken)
+        {
+            return ExtractAnalysis(filePath, expectedDurationMs, reportProgressPercent, cancellationToken)?.BassEnvelope;
+        }
+
+        /// <summary>
+        /// Decodes the audio file in a single pass and returns both bass-weighted (for beat detection)
+        /// and vocal-band 300-3400 Hz (for waveform auto-sync) 20ms envelopes.
+        /// </summary>
+        public static AudioAnalysisData ExtractAnalysis(
             string filePath,
             int expectedDurationMs,
             Action<int> reportProgressPercent,
@@ -88,16 +117,30 @@ namespace MusicBeePlugin
                 if (sampleRate == 0) sampleRate = 44100;
 
                 // 20 ms hop (~50 Hz envelope)
-                int framesPerBin = Math.Max(1, (int)Math.Round(sampleRate * 0.020));
-                var envelope = new List<float>(expectedDurationMs > 0 ? (expectedDurationMs / 20) + 64 : 8192);
+                const int binMs = 20;
+                int framesPerBin = Math.Max(1, (int)Math.Round(sampleRate * (binMs / 1000.0)));
+                int initialCap = expectedDurationMs > 0 ? (expectedDurationMs / binMs) + 64 : 8192;
+                var bassEnvelope = new List<float>(initialCap);
+                var vocalEnvelope = new List<float>(initialCap);
 
-                // Simple 1-pole low-pass filter (~220 Hz) to emphasize kick/bass rhythm while keeping full-band blend
-                double rc = 1.0 / (2.0 * Math.PI * 220.0);
                 double dt = 1.0 / sampleRate;
-                double alpha = dt / (rc + dt);
-                double lpState = 0.0;
 
-                double binEnergy = 0.0;
+                // 1-pole low-pass (~220 Hz) for bass/kick rhythm
+                double bassRc = 1.0 / (2.0 * Math.PI * 220.0);
+                double bassAlpha = dt / (bassRc + dt);
+                double bassLp = 0.0;
+
+                // 1-pole band-pass (~300 Hz HP -> ~3400 Hz LP) for vocal-band energy
+                double vocalHpRc = 1.0 / (2.0 * Math.PI * 300.0);
+                double vocalHpAlpha = vocalHpRc / (vocalHpRc + dt);
+                double vocalLpRc = 1.0 / (2.0 * Math.PI * 3400.0);
+                double vocalLpAlpha = dt / (vocalLpRc + dt);
+                double vocalPrevIn = 0.0;
+                double vocalHp = 0.0;
+                double vocalLp = 0.0;
+
+                double bassEnergy = 0.0;
+                double vocalEnergy = 0.0;
                 int framesInBin = 0;
                 int lastReportedPct = -1;
                 double duration100ns = expectedDurationMs > 0 ? expectedDurationMs * 10000.0 : 0.0;
@@ -147,16 +190,25 @@ namespace MusicBeePlugin
                                             }
                                             mono /= ch;
 
-                                            lpState += alpha * (mono - lpState);
-                                            // Blend 75% low-pass (kick/bass) + 25% full-band (snare/acoustic transients)
-                                            double weighted = 0.75 * lpState + 0.25 * mono;
-                                            binEnergy += weighted * weighted;
+                                            // Bass-weighted signal
+                                            bassLp += bassAlpha * (mono - bassLp);
+                                            double bassWeighted = 0.75 * bassLp + 0.25 * mono;
+                                            bassEnergy += bassWeighted * bassWeighted;
+
+                                            // Vocal-band signal (300 - 3400 Hz)
+                                            vocalHp = vocalHpAlpha * (vocalHp + mono - vocalPrevIn);
+                                            vocalPrevIn = mono;
+                                            vocalLp += vocalLpAlpha * (vocalHp - vocalLp);
+                                            vocalEnergy += vocalLp * vocalLp;
+
                                             framesInBin++;
 
                                             if (framesInBin >= framesPerBin)
                                             {
-                                                envelope.Add((float)Math.Sqrt(binEnergy / framesInBin));
-                                                binEnergy = 0.0;
+                                                bassEnvelope.Add((float)Math.Sqrt(bassEnergy / framesInBin));
+                                                vocalEnvelope.Add((float)Math.Sqrt(vocalEnergy / framesInBin));
+                                                bassEnergy = 0.0;
+                                                vocalEnergy = 0.0;
                                                 framesInBin = 0;
                                             }
                                         }
@@ -194,11 +246,15 @@ namespace MusicBeePlugin
 
                 if (framesInBin > 0)
                 {
-                    envelope.Add((float)Math.Sqrt(binEnergy / framesInBin));
+                    bassEnvelope.Add((float)Math.Sqrt(bassEnergy / framesInBin));
+                    vocalEnvelope.Add((float)Math.Sqrt(vocalEnergy / framesInBin));
                 }
 
                 reportProgressPercent?.Invoke(100);
-                return envelope.Count >= 64 ? envelope.ToArray() : null;
+                if (bassEnvelope.Count < 64) return null;
+
+                int actualDurationMs = expectedDurationMs > 2000 ? expectedDurationMs : bassEnvelope.Count * binMs;
+                return new AudioAnalysisData(bassEnvelope.ToArray(), vocalEnvelope.ToArray(), binMs, actualDurationMs);
             }
             catch
             {

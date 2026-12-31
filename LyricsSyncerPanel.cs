@@ -46,7 +46,9 @@ namespace MusicBeePlugin
         private List<int> _pendingMultiShiftSelection;
         private int _deselectDisplayRowIndex = -1;
 
-        // Beat detection state (off by default)
+        // Beat detection & waveform analysis cache
+        private AudioAnalysisData _audioAnalysis;
+        private string _audioAnalysisFileUrl;
         private BeatTrackResult _beats = BeatTrackResult.Empty;
         private string _beatsFileUrl;
         private CancellationTokenSource _beatCts;
@@ -309,6 +311,7 @@ namespace MusicBeePlugin
             _syncBar.Controls.Add(MakeButton("⇿ Len", "Distribute intermediate timestamps between first & last selected lines proportionally by text length", (s, e) => DistributeSelection(proportional: true)));
             _syncBar.Controls.Add(MakeButton("⇿ Even", "Distribute intermediate timestamps evenly between first & last selected lines", (s, e) => DistributeSelection(proportional: false)));
             _syncBar.Controls.Add(MakeButton("⇿ Gaps", "Interpolate all untimed gaps between timed anchors across the whole song", (s, e) => FillAllGaps()));
+            _syncBar.Controls.Add(MakeButton("⚡ Auto", "Rough waveform auto-sync for untimed lines using vocal-band energy & beats (preserves existing anchors; Ctrl+Z to undo)", (s, e) => StartWaveformAutoSync()));
 
             // Row 3: Lyrics DataGridView
             _grid = new DataGridView
@@ -859,6 +862,8 @@ namespace MusicBeePlugin
                 _history.Clear();
                 _lastHighlightedRow = -1;
                 CancelBeatDetection();
+                _audioAnalysis = null;
+                _audioAnalysisFileUrl = null;
                 _beats = BeatTrackResult.Empty;
                 _beatsFileUrl = null;
                 _chkLoopSelection.Checked = false;
@@ -2092,6 +2097,20 @@ namespace MusicBeePlugin
             catch { }
 
             // Primary path: decode the local audio file asynchronously via Windows Media Foundation with progress reporting.
+            if (string.Equals(_audioAnalysisFileUrl, targetUrl, StringComparison.OrdinalIgnoreCase) && _audioAnalysis != null)
+            {
+                var cachedResult = BeatDetector.DetectFromSoundGraph(_audioAnalysis.BassEnvelope, _audioAnalysis.DurationMs, bpmHint);
+                if (cachedResult.HasBeats)
+                {
+                    _beats = cachedResult;
+                    _beatsFileUrl = targetUrl;
+                    _grid.Invalidate();
+                    if (showStatus)
+                        SetStatus($"Beats ON (~{cachedResult.EstimatedBpm:0.#} BPM, {cachedResult.BeatsMs.Count} beats).");
+                }
+                return;
+            }
+
             if (!File.Exists(targetUrl))
             {
                 var fallback = BeatDetector.BuildFallbackFromBpmTag(dur, bpmHint);
@@ -2118,7 +2137,7 @@ namespace MusicBeePlugin
 
             Task.Run(() =>
             {
-                float[] env = MediaFoundationAudioReader.ExtractEnvelope(
+                var analysis = MediaFoundationAudioReader.ExtractAnalysis(
                     targetUrl,
                     dur,
                     pct =>
@@ -2139,9 +2158,8 @@ namespace MusicBeePlugin
 
                 if (ct.IsCancellationRequested) return;
 
-                int effectiveDur = dur > 2000 ? dur : (env != null ? env.Length * 20 : 0);
-                BeatTrackResult result = (env != null)
-                    ? BeatDetector.DetectFromSoundGraph(env, effectiveDur, bpmHint)
+                BeatTrackResult result = (analysis != null)
+                    ? BeatDetector.DetectFromSoundGraph(analysis.BassEnvelope, analysis.DurationMs, bpmHint)
                     : BeatDetector.BuildFallbackFromBpmTag(dur, bpmHint);
 
                 if (ct.IsCancellationRequested || IsDisposed) return;
@@ -2156,6 +2174,12 @@ namespace MusicBeePlugin
 
                         if (!string.Equals(_currentFileUrl, targetUrl, StringComparison.OrdinalIgnoreCase))
                             return;
+
+                        if (analysis != null)
+                        {
+                            _audioAnalysis = analysis;
+                            _audioAnalysisFileUrl = targetUrl;
+                        }
 
                         if (result.HasBeats)
                         {
@@ -2173,6 +2197,148 @@ namespace MusicBeePlugin
                 }
                 catch { }
             }, ct);
+        }
+
+        private void StartWaveformAutoSync()
+        {
+            if (_doc.Lines.Count == 0)
+            {
+                SetStatus("No lyrics loaded to auto-sync.");
+                return;
+            }
+
+            string targetUrl = _currentFileUrl;
+            if (string.IsNullOrEmpty(targetUrl) || !File.Exists(targetUrl))
+            {
+                SetStatus("Waveform Auto-Sync requires a local audio file.");
+                return;
+            }
+
+            bool allTimed = true;
+            foreach (var l in _doc.Lines)
+            {
+                if (!l.TimestampMs.HasValue)
+                {
+                    allTimed = false;
+                    break;
+                }
+            }
+
+            bool clearExisting = false;
+            if (allTimed)
+            {
+                var res = MessageBox.Show(
+                    this,
+                    "All lines already have timestamps. Clear them and run a fresh waveform Auto-Sync? (You can Undo with Ctrl+Z.)",
+                    "Waveform Auto-Sync",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question);
+                if (res != DialogResult.Yes) return;
+                clearExisting = true;
+            }
+
+            // If we already decoded this track's audio, apply immediately!
+            if (string.Equals(_audioAnalysisFileUrl, targetUrl, StringComparison.OrdinalIgnoreCase) && _audioAnalysis != null)
+            {
+                ApplyWaveformAutoSync(_audioAnalysis, clearExisting);
+                return;
+            }
+
+            CancelBeatDetection();
+            int dur = IsEditingNowPlayingTrack() ? _mbApi.NowPlaying_GetDuration() : _currentDurMs;
+
+            _beatCts = new CancellationTokenSource();
+            var ct = _beatCts.Token;
+            _beatProgressBar.Value = 0;
+            _beatProgressBar.Visible = true;
+            SetStatus("Analyzing vocal waveform for Auto-Sync... 0%");
+
+            Task.Run(() =>
+            {
+                var analysis = MediaFoundationAudioReader.ExtractAnalysis(
+                    targetUrl,
+                    dur,
+                    pct =>
+                    {
+                        if (ct.IsCancellationRequested || IsDisposed) return;
+                        try
+                        {
+                            BeginInvoke((Action)(() =>
+                            {
+                                if (ct.IsCancellationRequested || IsDisposed) return;
+                                _beatProgressBar.Value = Math.Max(0, Math.Min(100, pct));
+                                SetStatus($"Analyzing vocal waveform for Auto-Sync... {pct}%");
+                            }));
+                        }
+                        catch { }
+                    },
+                    ct);
+
+                if (ct.IsCancellationRequested || IsDisposed) return;
+
+                BeatTrackResult beats = (analysis != null)
+                    ? BeatDetector.DetectFromSoundGraph(analysis.BassEnvelope, analysis.DurationMs)
+                    : BeatTrackResult.Empty;
+
+                if (ct.IsCancellationRequested || IsDisposed) return;
+
+                try
+                {
+                    BeginInvoke((Action)(() =>
+                    {
+                        if (ct.IsCancellationRequested || IsDisposed) return;
+                        _beatProgressBar.Visible = false;
+                        _beatProgressBar.Value = 0;
+
+                        if (!string.Equals(_currentFileUrl, targetUrl, StringComparison.OrdinalIgnoreCase))
+                            return;
+
+                        if (analysis == null)
+                        {
+                            SetStatus("Could not decode audio for Waveform Auto-Sync.");
+                            return;
+                        }
+
+                        _audioAnalysis = analysis;
+                        _audioAnalysisFileUrl = targetUrl;
+                        if (beats.HasBeats)
+                        {
+                            _beats = beats;
+                            _beatsFileUrl = targetUrl;
+                        }
+
+                        ApplyWaveformAutoSync(analysis, clearExisting);
+                    }));
+                }
+                catch { }
+            }, ct);
+        }
+
+        private void ApplyWaveformAutoSync(AudioAnalysisData analysis, bool clearExisting)
+        {
+            _history.PushSnapshot(_doc);
+            if (clearExisting)
+            {
+                for (int i = 0; i < _doc.Lines.Count; i++)
+                    _doc.Lines[i].TimestampMs = null;
+            }
+
+            BeatTrackResult beatsToUse = (string.Equals(_beatsFileUrl, _currentFileUrl, StringComparison.OrdinalIgnoreCase) && _beats.HasBeats)
+                ? _beats
+                : BeatDetector.DetectFromSoundGraph(analysis.BassEnvelope, analysis.DurationMs);
+
+            var result = WaveformAutoSyncer.AutoSync(_doc, analysis.VocalEnvelope, analysis.DurationMs, beatsToUse);
+            if (result.LinesSynced == 0)
+            {
+                _doc = _history.Undo(_doc);
+                SetStatus("Auto-Sync did not find any untimed lines to sync.");
+                return;
+            }
+
+            MarkDirty();
+            RefreshGrid(0);
+            string anchorNote = result.AnchorsPreserved > 0 ? $" (kept {result.AnchorsPreserved} anchor(s))" : "";
+            SetStatus($"Auto-synced {result.LinesSynced} line(s){anchorNote}. Use Ctrl+Z to undo or « ‹ › » to fine-tune.");
         }
 
         private void SetStatus(string message)

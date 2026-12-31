@@ -26,6 +26,7 @@ namespace LrcSyncTests
             Test("GoogleLyricsConverter extracts and decodes Google HTML lyrics", TestGoogleLyricsConverter);
             Test("BeatDetector detects 120 BPM pulse train and range queries", TestBeatDetector);
             Test("MediaFoundationAudioReader decodes WAV with progress and detects beats", TestMediaFoundationDecoder);
+            Test("WaveformAutoSyncer skips intro/outro and respects anchors", TestWaveformAutoSyncer);
             Test("Undo and Redo history", TestUndoRedo);
 
             Console.WriteLine($"\nResults: {_passed} passed, {_failed} failed.");
@@ -288,6 +289,44 @@ namespace LrcSyncTests
                 if (System.IO.File.Exists(tempWav))
                     System.IO.File.Delete(tempWav);
             }
+        }
+
+        private static void TestWaveformAutoSyncer()
+        {
+            // 30-second track (1500 bins @ 20ms):
+            // 0..5s quiet intro, 5..12s Verse 1, 12..18s quiet instrumental break, 18..25s Verse 2, 25..30s quiet outro
+            int durationMs = 30000;
+            int n = 1500;
+            var vocal = new float[n];
+            for (int i = 0; i < n; i++)
+            {
+                int ms = i * 20;
+                bool isVerse = (ms >= 5000 && ms < 12000) || (ms >= 18000 && ms < 25000);
+                vocal[i] = isVerse ? 0.85f : 0.03f;
+            }
+
+            // Full-song auto-sync (no anchors)
+            var doc = LrcDocument.Parse("Verse one line A\nVerse one line B\n\nVerse two line A\nVerse two line B");
+            var res = WaveformAutoSyncer.AutoSync(doc, vocal, durationMs);
+            AssertEqual(5, res.LinesSynced, "All 5 lines synced");
+            if (doc.Lines[0].TimestampMs < 4500 || doc.Lines[0].TimestampMs > 6000)
+                throw new Exception($"Expected line 0 near 5000ms (after intro), got {doc.Lines[0].TimestampMs}");
+            // Monotonic timestamps
+            for (int i = 1; i < doc.Lines.Count; i++)
+            {
+                if (doc.Lines[i].TimestampMs <= doc.Lines[i - 1].TimestampMs)
+                    throw new Exception($"Expected monotonic timestamps at line {i}");
+            }
+
+            // Anchor-preserving auto-sync
+            var anchored = LrcDocument.Parse("[00:05.00]Start\nMiddle line\n[00:12.00]End");
+            var res2 = WaveformAutoSyncer.AutoSync(anchored, vocal, durationMs);
+            AssertEqual(1, res2.LinesSynced, "Only untimed line synced");
+            AssertEqual(2, res2.AnchorsPreserved, "Both anchors preserved");
+            AssertEqual(5000, anchored.Lines[0].TimestampMs, "Anchor 0 unchanged");
+            AssertEqual(12000, anchored.Lines[2].TimestampMs, "Anchor 2 unchanged");
+            if (anchored.Lines[1].TimestampMs <= 5000 || anchored.Lines[1].TimestampMs >= 12000)
+                throw new Exception($"Expected middle line between 5000 and 12000, got {anchored.Lines[1].TimestampMs}");
         }
 
         private static void TestUndoRedo()
