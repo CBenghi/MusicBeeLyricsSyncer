@@ -24,6 +24,10 @@ When beat detection or waveform auto-sync runs on a local track, `IMFSourceReade
      ```
    - Because lead vocals in stereo mixes are typically panned dead-center while guitars, keyboards, backing vocals, and reverb are panned wide, this suppresses instrumental intros, solos, and fade-outs much better than plain mono energy.
 
+3. **Consonant/vowel texture cues ("oblique illumination")**
+   - **Zero-Crossing Rate (`ZcrEnvelope`)**: counts sign flips per 20 ms bin on the Mid vocal-band signal. Its local standard deviation (`±150 ms`) is high when vocals alternate between smooth vowels and sharp consonants, and low on steady pads or constant noise.
+   - **Sibilance (`SibilanceEnvelope`)**: 1-pole band-pass (**4,000–8,000 Hz**) RMS on Mid, capturing crisp consonant bursts (`s`, `t`, `f`, `sh`).
+
 ---
 
 ## 2. Beat Detection
@@ -57,9 +61,11 @@ Implemented in `WaveformAutoSyncer.cs`.
 
 ### Pipeline
 
-1. **Dual-scale smoothing**
-   - Normalizes `CenterVocal` to `[0, 1]`.
-   - Computes a short-term moving average (`~240 ms` window) for vocal presence and onsets, and a medium-term moving average (`~2.0 s` window) for outro detection.
+1. **Multi-cue vocal scoring (oblique illumination)**
+   - Normalizes `CenterVocal` to `[0, 1]` and computes a short-term moving average (`~240 ms`).
+   - **3–8 Hz Syllable-Rate Modulation**: band-passes the 50 Hz vocal envelope itself at **2.8–8.5 Hz**, rectifies and smooths (`±220 ms`), and gates `smooth * (0.50 + 0.50 * mod)` — dimming sustained guitar/organ/string solos while keeping syllabic singing bright.
+   - **Consonant/Vowel Texture**: blends `0.65 * localStdDev(ZCR) + 0.35 * sibilance` and gates `combined * (0.65 + 0.35 * texture)`.
+   - Re-normalizes the combined vocal score and computes a medium-term moving average (`~2.0 s`) for outro detection.
 
 2. **Saturated vocal-presence curve**
    - Computes percentile landmarks (`p15`, `p25`, `p50`, `p80`) of the smoothed vocal envelope.
@@ -93,11 +99,14 @@ Implemented in `WaveformAutoSyncer.cs`.
 
 Evaluated against real synced MP3s across two disjoint sets (10-track development set + 13-track unseen held-out set spanning rock, ballads, pop, folk, live recordings, and progressive rock):
 
-| Scenario (13 Unseen Held-Out Tracks) | Waveform Auto-Sync (Median / MAE) | Plain Linear Baseline (Median / MAE) |
-|---|---|---|
-| **0 anchors (full song)** | 12.25 s / 21.15 s | — |
-| **2 anchors (1st + last line)** | **5.82 s / 13.45 s** | 7.08 s / 17.74 s |
-| **Section anchors (every 8th line)** | **1.05 s / 3.40 s** | 1.03 s / 3.90 s |
+| Scenario (13 Unseen Held-Out Tracks) | CenterVocal Only (Med / MAE) | + 3–8 Hz Mod + ZCR/Sibilance (Med / MAE) | Plain Linear Baseline (Med / MAE) |
+|---|---|---|---|
+| **Intro detection** | 5.62 s | **2.62 s** *(>2× better)* | — |
+| **0 anchors (full song)** | 12.24 s / 21.12 s | **11.57 s / 20.43 s** | — |
+| **2 anchors (1st + last line)** | 5.82 s / 13.46 s | **5.80 s / 13.30 s** | 7.08 s / 17.74 s |
+| **Section anchors (every 8th line)** | 1.08 s / 3.41 s | **1.05 s / 3.40 s** | 1.03 s / 3.90 s |
+
+*(We also tested a 3-band amplitude self-similarity "Chorus Mirror" heuristic, which fired rarely and degraded 2-anchor accuracy on held-out tracks because amplitude envelopes alone lack harmonic/chroma specificity; it is disabled by default.)*
 
 ### Known Limitations
 - **Waveforms cannot recognize words**: Center-panned instrumental solos (e.g., guitar/synth/sax solos occupying 300–3,400 Hz) look similar to singing in an amplitude envelope. As a result, 0-anchor auto-sync is a rough first pass rather than a finished sync.

@@ -2440,7 +2440,7 @@ namespace MusicBeePlugin
                 ? _beats
                 : BeatDetector.DetectFromSoundGraph(analysis.BassEnvelope, analysis.DurationMs);
 
-            var result = WaveformAutoSyncer.AutoSync(_doc, analysis.VocalEnvelope, analysis.DurationMs, beatsToUse);
+            var result = WaveformAutoSyncer.AutoSync(_doc, analysis, beatsToUse);
             if (result.LinesSynced == 0)
             {
                 _doc = _history.Undo(_doc);

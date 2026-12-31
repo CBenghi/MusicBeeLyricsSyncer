@@ -9,13 +9,23 @@ namespace MusicBeePlugin
     {
         public float[] BassEnvelope { get; }
         public float[] VocalEnvelope { get; }
+        public float[] SibilanceEnvelope { get; }
+        public float[] ZcrEnvelope { get; }
         public int BinMs { get; }
         public int DurationMs { get; }
 
-        public AudioAnalysisData(float[] bassEnvelope, float[] vocalEnvelope, int binMs, int durationMs)
+        public AudioAnalysisData(
+            float[] bassEnvelope,
+            float[] vocalEnvelope,
+            int binMs,
+            int durationMs,
+            float[] sibilanceEnvelope = null,
+            float[] zcrEnvelope = null)
         {
             BassEnvelope = bassEnvelope;
             VocalEnvelope = vocalEnvelope;
+            SibilanceEnvelope = sibilanceEnvelope;
+            ZcrEnvelope = zcrEnvelope;
             BinMs = binMs;
             DurationMs = durationMs;
         }
@@ -122,6 +132,8 @@ namespace MusicBeePlugin
                 int initialCap = expectedDurationMs > 0 ? (expectedDurationMs / binMs) + 64 : 8192;
                 var bassEnvelope = new List<float>(initialCap);
                 var vocalEnvelope = new List<float>(initialCap);
+                var sibilanceEnvelope = new List<float>(initialCap);
+                var zcrEnvelope = new List<float>(initialCap);
 
                 double dt = 1.0 / sampleRate;
 
@@ -135,12 +147,21 @@ namespace MusicBeePlugin
                 double vocalHpAlpha = vocalHpRc / (vocalHpRc + dt);
                 double vocalLpRc = 1.0 / (2.0 * Math.PI * 3400.0);
                 double vocalLpAlpha = dt / (vocalLpRc + dt);
-                double midPrevIn = 0.0, midHp = 0.0, midLp = 0.0;
+                double midPrevIn = 0.0, midHp = 0.0, midLp = 0.0, prevMidLp = 0.0;
                 double sidePrevIn = 0.0, sideHp = 0.0, sideLp = 0.0;
+
+                // 1-pole band-pass (~4000 Hz HP -> ~8000 Hz LP) for consonant sibilance ("s", "t", "f", "sh")
+                double sibHpRc = 1.0 / (2.0 * Math.PI * 4000.0);
+                double sibHpAlpha = sibHpRc / (sibHpRc + dt);
+                double sibLpRc = 1.0 / (2.0 * Math.PI * 8000.0);
+                double sibLpAlpha = dt / (sibLpRc + dt);
+                double sibPrevIn = 0.0, sibHp = 0.0, sibLp = 0.0;
 
                 double bassEnergy = 0.0;
                 double midVocalEnergy = 0.0;
                 double sideVocalEnergy = 0.0;
+                double sibEnergy = 0.0;
+                int zcrCount = 0;
                 int framesInBin = 0;
                 int lastReportedPct = -1;
                 double duration100ns = expectedDurationMs > 0 ? expectedDurationMs * 10000.0 : 0.0;
@@ -208,6 +229,10 @@ namespace MusicBeePlugin
                                             midLp += vocalLpAlpha * (midHp - midLp);
                                             midVocalEnergy += midLp * midLp;
 
+                                            if ((midLp >= 0.0 && prevMidLp < 0.0) || (midLp < 0.0 && prevMidLp >= 0.0))
+                                                zcrCount++;
+                                            prevMidLp = midLp;
+
                                             // Side (stereo-panned instruments/reverb) vocal-band signal
                                             if (ch >= 2)
                                             {
@@ -217,20 +242,30 @@ namespace MusicBeePlugin
                                                 sideVocalEnergy += sideLp * sideLp;
                                             }
 
+                                            // Consonant sibilance band (4000 - 8000 Hz on Mid)
+                                            sibHp = sibHpAlpha * (sibHp + mono - sibPrevIn);
+                                            sibPrevIn = mono;
+                                            sibLp += sibLpAlpha * (sibHp - sibLp);
+                                            sibEnergy += sibLp * sibLp;
+
                                             framesInBin++;
 
                                             if (framesInBin >= framesPerBin)
                                             {
                                                 double midRms = Math.Sqrt(midVocalEnergy / framesInBin);
                                                 double sideRms = Math.Sqrt(sideVocalEnergy / framesInBin);
-                                                // Center-dominant vocal energy suppresses wide stereo guitars/synths/reverb
                                                 double centerVocal = Math.Max(0.0, midRms - 0.75 * sideRms);
 
                                                 bassEnvelope.Add((float)Math.Sqrt(bassEnergy / framesInBin));
                                                 vocalEnvelope.Add((float)centerVocal);
+                                                sibilanceEnvelope.Add((float)Math.Sqrt(sibEnergy / framesInBin));
+                                                zcrEnvelope.Add((float)zcrCount / framesInBin);
+
                                                 bassEnergy = 0.0;
                                                 midVocalEnergy = 0.0;
                                                 sideVocalEnergy = 0.0;
+                                                sibEnergy = 0.0;
+                                                zcrCount = 0;
                                                 framesInBin = 0;
                                             }
                                         }
@@ -272,13 +307,21 @@ namespace MusicBeePlugin
                     double sideRms = Math.Sqrt(sideVocalEnergy / framesInBin);
                     bassEnvelope.Add((float)Math.Sqrt(bassEnergy / framesInBin));
                     vocalEnvelope.Add((float)Math.Max(0.0, midRms - 0.75 * sideRms));
+                    sibilanceEnvelope.Add((float)Math.Sqrt(sibEnergy / framesInBin));
+                    zcrEnvelope.Add((float)zcrCount / framesInBin);
                 }
 
                 reportProgressPercent?.Invoke(100);
                 if (bassEnvelope.Count < 64) return null;
 
                 int actualDurationMs = expectedDurationMs > 2000 ? expectedDurationMs : bassEnvelope.Count * binMs;
-                return new AudioAnalysisData(bassEnvelope.ToArray(), vocalEnvelope.ToArray(), binMs, actualDurationMs);
+                return new AudioAnalysisData(
+                    bassEnvelope.ToArray(),
+                    vocalEnvelope.ToArray(),
+                    binMs,
+                    actualDurationMs,
+                    sibilanceEnvelope.ToArray(),
+                    zcrEnvelope.ToArray());
             }
             catch
             {
