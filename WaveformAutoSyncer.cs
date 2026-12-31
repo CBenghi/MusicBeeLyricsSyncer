@@ -20,9 +20,10 @@ namespace MusicBeePlugin
     }
 
     /// <summary>
-    /// Rough first-pass lyric auto-syncer driven by a vocal-band (300-3400 Hz) amplitude envelope
-    /// and optional beat timestamps. Respects existing anchored timestamps and maps untimed lines
-    /// proportionally onto cumulative vocal activity while snapping to vocal onsets / beats.
+    /// Rough first-pass lyric auto-syncer driven by a center-dominant vocal-band (300-3400 Hz)
+    /// amplitude envelope and optional beat timestamps. Uses saturated vocal-presence probability
+    /// (so quiet verses and loud choruses are weighted equally, while instrumental breaks are skipped),
+    /// phrase-overhead text weighting, and vocal-onset / beat snapping.
     /// </summary>
     public static class WaveformAutoSyncer
     {
@@ -38,7 +39,7 @@ namespace MusicBeePlugin
             int n = vocalEnvelope.Length;
             double binMs = (double)durationMs / n;
 
-            // 1. Normalize and smooth vocal-band envelope (~240ms window)
+            // 1. Normalize vocal envelope
             var norm = new double[n];
             double maxVal = 0.0;
             for (int i = 0; i < n; i++)
@@ -54,31 +55,39 @@ namespace MusicBeePlugin
             for (int i = 0; i < n; i++)
                 norm[i] /= maxVal;
 
+            // Short-term smooth (~240ms) for vocal presence & onsets
             int smoothHalf = Math.Max(1, (int)Math.Round(120.0 / binMs));
-            var smooth = new double[n];
-            for (int i = 0; i < n; i++)
-            {
-                int a = Math.Max(0, i - smoothHalf);
-                int b = Math.Min(n - 1, i + smoothHalf);
-                double sum = 0.0;
-                for (int j = a; j <= b; j++) sum += norm[j];
-                smooth[i] = sum / (b - a + 1);
-            }
+            var smooth = MovingAverage(norm, smoothHalf);
 
-            // Compute adaptive noise floor (~25th percentile) and vocal threshold
+            // Medium-term smooth (~2.0s) for intro/outro & instrumental-break detection
+            int medHalf = Math.Max(2, (int)Math.Round(1000.0 / binMs));
+            var medSmooth = MovingAverage(norm, medHalf);
+
+            // Compute percentile thresholds
             var sorted = (double[])smooth.Clone();
             Array.Sort(sorted);
+            double p15 = sorted[(int)(n * 0.15)];
             double p25 = sorted[(int)(n * 0.25)];
-            double p75 = sorted[(int)(n * 0.75)];
-            double activeThreshold = Math.Max(0.10, p25 + (p75 - p25) * 0.35);
+            double p50 = sorted[(int)(n * 0.50)];
+            double p80 = sorted[(int)(n * 0.80)];
 
-            // Build vocal-activity weight curve (quiet/instrumental pauses have very low weight so lines skip them)
+            // Saturated vocal-presence probability in [0.20, 1.0]:
+            // Quiet verses and loud choruses both saturate near 1.0 so loudness changes do NOT distort timing;
+            // only genuine instrumental / quiet gaps drop low.
+            double floor = p15;
+            double knee = Math.Max(floor + 0.04, p25 + (p50 - p25) * 0.5);
+            double span = Math.Max(0.03, knee - floor);
+
             var activity = new double[n];
             var onset = new double[n];
             for (int i = 0; i < n; i++)
             {
-                double above = smooth[i] - p25 * 0.9;
-                activity[i] = above > 0.02 ? Math.Pow(above, 1.35) : 0.015;
+                double x = (smooth[i] - floor) / span;
+                double prob = x <= 0.0 ? 0.0 : (x >= 1.0 ? 1.0 : x);
+                // Smoothstep saturation + gentle baseline so we never stall completely in quiet passages
+                prob = prob * prob * (3.0 - 2.0 * prob);
+                activity[i] = 0.20 + 0.80 * prob;
+
                 if (i > 0)
                 {
                     double diff = smooth[i] - smooth[i - 1];
@@ -86,10 +95,11 @@ namespace MusicBeePlugin
                 }
             }
 
-            // Detect vocal start (skipping instrumental intro) and vocal end (skipping outro)
-            int sustainBins = Math.Max(2, (int)Math.Round(350.0 / binMs));
-            int vocalStartBin = FindSustainedStart(smooth, activeThreshold, sustainBins);
-            int vocalEndBin = FindSustainedEnd(smooth, activeThreshold, sustainBins);
+            // Detect vocal start & end using sustained center-vocal energy
+            double entryThresh = Math.Max(0.12, p25 + (p80 - p25) * 0.36);
+            int sustainBins = Math.Max(2, (int)Math.Round(550.0 / binMs));
+            int vocalStartBin = FindSustainedStart(smooth, entryThresh, sustainBins);
+            int vocalEndBin = FindSustainedEnd(medSmooth, entryThresh, sustainBins);
 
             if (vocalEndBin <= vocalStartBin + sustainBins)
             {
@@ -112,24 +122,21 @@ namespace MusicBeePlugin
 
             if (anchors.Count == 0)
             {
-                // Full-song auto-sync across [vocalStartMs, vocalEndMs]
                 linesSynced = SyncSpan(doc, 0, doc.Lines.Count - 1, vocalStartMs, vocalEndMs, includeStart: true, activity, onset, binMs, beats);
             }
             else
             {
-                // Leading untimed block before first anchor
                 int firstAnchor = anchors[0];
                 if (firstAnchor > 0)
                 {
                     int firstAnchorMs = doc.Lines[firstAnchor].TimestampMs.Value;
-                    int leadStart = Math.Min(vocalStartMs, Math.Max(0, firstAnchorMs - firstAnchor * 2500));
+                    int leadStart = Math.Min(vocalStartMs, Math.Max(0, firstAnchorMs - firstAnchor * 2800));
                     if (firstAnchorMs > leadStart + 300)
                     {
                         linesSynced += SyncSpan(doc, 0, firstAnchor - 1, leadStart, firstAnchorMs, includeStart: true, activity, onset, binMs, beats);
                     }
                 }
 
-                // Intermediate blocks between consecutive anchors
                 for (int a = 0; a < anchors.Count - 1; a++)
                 {
                     int startIdx = anchors[a];
@@ -142,12 +149,11 @@ namespace MusicBeePlugin
                     }
                 }
 
-                // Trailing untimed block after last anchor
                 int lastAnchor = anchors[anchors.Count - 1];
                 if (lastAnchor < doc.Lines.Count - 1)
                 {
                     int lastAnchorMs = doc.Lines[lastAnchor].TimestampMs.Value;
-                    int trailEnd = Math.Max(vocalEndMs, Math.Min(durationMs - 500, lastAnchorMs + (doc.Lines.Count - lastAnchor) * 2500));
+                    int trailEnd = Math.Max(vocalEndMs, Math.Min(durationMs - 500, lastAnchorMs + (doc.Lines.Count - lastAnchor) * 2800));
                     if (trailEnd > lastAnchorMs + 300)
                     {
                         linesSynced += SyncSpan(doc, lastAnchor, doc.Lines.Count - 1, lastAnchorMs, trailEnd, includeStart: false, activity, onset, binMs, beats);
@@ -156,6 +162,22 @@ namespace MusicBeePlugin
             }
 
             return new AutoSyncResult(linesSynced, anchors.Count, vocalStartMs, vocalEndMs);
+        }
+
+        private static double[] MovingAverage(double[] src, int halfWindow)
+        {
+            int n = src.Length;
+            var prefix = new double[n + 1];
+            for (int i = 0; i < n; i++) prefix[i + 1] = prefix[i] + src[i];
+
+            var dst = new double[n];
+            for (int i = 0; i < n; i++)
+            {
+                int a = Math.Max(0, i - halfWindow);
+                int b = Math.Min(n - 1, i + halfWindow);
+                dst[i] = (prefix[b + 1] - prefix[a]) / (b - a + 1);
+            }
+            return dst;
         }
 
         private static int SyncSpan(
@@ -176,7 +198,6 @@ namespace MusicBeePlugin
             int binStart = Math.Max(0, Math.Min(n - 1, (int)Math.Round(startMs / binMs)));
             int binEnd = Math.Max(binStart + 1, Math.Min(n - 1, (int)Math.Round(endMs / binMs)));
 
-            // Build cumulative vocal activity within [binStart, binEnd]
             int len = binEnd - binStart + 1;
             var cum = new double[len];
             double totalAct = 0.0;
@@ -186,7 +207,6 @@ namespace MusicBeePlugin
                 cum[i] = totalAct;
             }
 
-            // Compute line weights for [fromIdx..toIdx]
             int count = toIdx - fromIdx + 1;
             var weights = new double[count];
             double totalWeight = 0.0;
@@ -210,10 +230,8 @@ namespace MusicBeePlugin
                     double targetFrac = totalWeight > 0 ? cumWeight / totalWeight : (double)i / count;
                     int rawMs = MapFractionToTime(targetFrac, cum, totalAct, binStart, binMs, startMs, endMs);
 
-                    // Snap to nearby vocal onset (±320ms) or beat (±160ms)
                     int snappedMs = SnapToOnsetOrBeat(rawMs, onset, binMs, beats, startMs, endMs);
 
-                    // Keep strictly monotonic with a tiny minimum spacing
                     if (i > 0 && snappedMs < prevAssignedMs + 200)
                         snappedMs = Math.Min(endMs - 50, prevAssignedMs + 200);
                     snappedMs = Math.Max(startMs, Math.Min(endMs - 20, snappedMs));
@@ -268,7 +286,7 @@ namespace MusicBeePlugin
         {
             int n = onset.Length;
             int centerBin = Math.Max(0, Math.Min(n - 1, (int)Math.Round(rawMs / binMs)));
-            int radiusBins = Math.Max(1, (int)Math.Round(320.0 / binMs));
+            int radiusBins = Math.Max(1, (int)Math.Round(260.0 / binMs));
             int lo = Math.Max(0, centerBin - radiusBins);
             int hi = Math.Min(n - 1, centerBin + radiusBins);
 
@@ -276,8 +294,7 @@ namespace MusicBeePlugin
             double bestOnset = 0.0;
             for (int i = lo; i <= hi; i++)
             {
-                // Slightly prefer onsets closer to rawMs
-                double distPenalty = 1.0 - 0.35 * (Math.Abs(i - centerBin) / (double)(radiusBins + 1));
+                double distPenalty = 1.0 - 0.40 * (Math.Abs(i - centerBin) / (double)(radiusBins + 1));
                 double score = onset[i] * distPenalty;
                 if (score > bestOnset)
                 {
@@ -288,10 +305,9 @@ namespace MusicBeePlugin
 
             int candidateMs = bestOnset > 0.03 ? (int)Math.Round(bestBin * binMs) : rawMs;
 
-            // If a detected beat is within ±160ms of the candidate, snap gently to the beat
             if (beats != null && beats.HasBeats)
             {
-                beats.GetBeatRangeIndices(candidateMs - 160, candidateMs + 161, out int bStart, out int bEnd);
+                beats.GetBeatRangeIndices(candidateMs - 140, candidateMs + 141, out int bStart, out int bEnd);
                 int nearestBeat = -1;
                 int nearestDist = int.MaxValue;
                 for (int b = bStart; b < bEnd; b++)
@@ -353,14 +369,15 @@ namespace MusicBeePlugin
         private static double ComputeTextWeight(string text)
         {
             if (string.IsNullOrWhiteSpace(text))
-                return 8.0; // Blank stanza-break line occupies a brief pause
+                return 16.0; // Blank stanza-break line occupies a brief musical pause
 
             int chars = 0;
             foreach (char c in text)
             {
                 if (!char.IsWhiteSpace(c)) chars++;
             }
-            return Math.Max(5.0, chars);
+            // Fixed phrase/breathing overhead + character rate matches real sung-line durations much better than raw char count.
+            return 22.0 + chars;
         }
     }
 }

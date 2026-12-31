@@ -130,17 +130,17 @@ namespace MusicBeePlugin
                 double bassAlpha = dt / (bassRc + dt);
                 double bassLp = 0.0;
 
-                // 1-pole band-pass (~300 Hz HP -> ~3400 Hz LP) for vocal-band energy
+                // 1-pole band-pass (~300 Hz HP -> ~3400 Hz LP) for Mid (center) and Side (stereo) vocal-band energy
                 double vocalHpRc = 1.0 / (2.0 * Math.PI * 300.0);
                 double vocalHpAlpha = vocalHpRc / (vocalHpRc + dt);
                 double vocalLpRc = 1.0 / (2.0 * Math.PI * 3400.0);
                 double vocalLpAlpha = dt / (vocalLpRc + dt);
-                double vocalPrevIn = 0.0;
-                double vocalHp = 0.0;
-                double vocalLp = 0.0;
+                double midPrevIn = 0.0, midHp = 0.0, midLp = 0.0;
+                double sidePrevIn = 0.0, sideHp = 0.0, sideLp = 0.0;
 
                 double bassEnergy = 0.0;
-                double vocalEnergy = 0.0;
+                double midVocalEnergy = 0.0;
+                double sideVocalEnergy = 0.0;
                 int framesInBin = 0;
                 int lastReportedPct = -1;
                 double duration100ns = expectedDurationMs > 0 ? expectedDurationMs * 10000.0 : 0.0;
@@ -182,33 +182,55 @@ namespace MusicBeePlugin
 
                                         for (int f = 0; f < frames; f++)
                                         {
-                                            double mono = 0.0;
                                             int baseByte = f * ch * 4;
-                                            for (int c = 0; c < ch; c++)
+                                            double mono;
+                                            double side = 0.0;
+                                            if (ch >= 2)
                                             {
-                                                mono += BitConverter.ToSingle(managedBytes, baseByte + c * 4);
+                                                double left = BitConverter.ToSingle(managedBytes, baseByte);
+                                                double right = BitConverter.ToSingle(managedBytes, baseByte + 4);
+                                                mono = 0.5 * (left + right);
+                                                side = 0.5 * (left - right);
                                             }
-                                            mono /= ch;
+                                            else
+                                            {
+                                                mono = BitConverter.ToSingle(managedBytes, baseByte);
+                                            }
 
                                             // Bass-weighted signal
                                             bassLp += bassAlpha * (mono - bassLp);
                                             double bassWeighted = 0.75 * bassLp + 0.25 * mono;
                                             bassEnergy += bassWeighted * bassWeighted;
 
-                                            // Vocal-band signal (300 - 3400 Hz)
-                                            vocalHp = vocalHpAlpha * (vocalHp + mono - vocalPrevIn);
-                                            vocalPrevIn = mono;
-                                            vocalLp += vocalLpAlpha * (vocalHp - vocalLp);
-                                            vocalEnergy += vocalLp * vocalLp;
+                                            // Mid (center) vocal-band signal (300 - 3400 Hz)
+                                            midHp = vocalHpAlpha * (midHp + mono - midPrevIn);
+                                            midPrevIn = mono;
+                                            midLp += vocalLpAlpha * (midHp - midLp);
+                                            midVocalEnergy += midLp * midLp;
+
+                                            // Side (stereo-panned instruments/reverb) vocal-band signal
+                                            if (ch >= 2)
+                                            {
+                                                sideHp = vocalHpAlpha * (sideHp + side - sidePrevIn);
+                                                sidePrevIn = side;
+                                                sideLp += vocalLpAlpha * (sideHp - sideLp);
+                                                sideVocalEnergy += sideLp * sideLp;
+                                            }
 
                                             framesInBin++;
 
                                             if (framesInBin >= framesPerBin)
                                             {
+                                                double midRms = Math.Sqrt(midVocalEnergy / framesInBin);
+                                                double sideRms = Math.Sqrt(sideVocalEnergy / framesInBin);
+                                                // Center-dominant vocal energy suppresses wide stereo guitars/synths/reverb
+                                                double centerVocal = Math.Max(0.0, midRms - 0.75 * sideRms);
+
                                                 bassEnvelope.Add((float)Math.Sqrt(bassEnergy / framesInBin));
-                                                vocalEnvelope.Add((float)Math.Sqrt(vocalEnergy / framesInBin));
+                                                vocalEnvelope.Add((float)centerVocal);
                                                 bassEnergy = 0.0;
-                                                vocalEnergy = 0.0;
+                                                midVocalEnergy = 0.0;
+                                                sideVocalEnergy = 0.0;
                                                 framesInBin = 0;
                                             }
                                         }
@@ -246,8 +268,10 @@ namespace MusicBeePlugin
 
                 if (framesInBin > 0)
                 {
+                    double midRms = Math.Sqrt(midVocalEnergy / framesInBin);
+                    double sideRms = Math.Sqrt(sideVocalEnergy / framesInBin);
                     bassEnvelope.Add((float)Math.Sqrt(bassEnergy / framesInBin));
-                    vocalEnvelope.Add((float)Math.Sqrt(vocalEnergy / framesInBin));
+                    vocalEnvelope.Add((float)Math.Max(0.0, midRms - 0.75 * sideRms));
                 }
 
                 reportProgressPercent?.Invoke(100);
