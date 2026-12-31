@@ -25,6 +25,7 @@ namespace LrcSyncTests
             Test("GetSelectionLoopRange spans full selected block", TestSelectionLoopRange);
             Test("GoogleLyricsConverter extracts and decodes Google HTML lyrics", TestGoogleLyricsConverter);
             Test("BeatDetector detects 120 BPM pulse train and range queries", TestBeatDetector);
+            Test("MediaFoundationAudioReader decodes WAV with progress and detects beats", TestMediaFoundationDecoder);
             Test("Undo and Redo history", TestUndoRedo);
 
             Console.WriteLine($"\nResults: {_passed} passed, {_failed} failed.");
@@ -223,6 +224,70 @@ namespace LrcSyncTests
             int inTwoSec = e - s;
             if (inTwoSec < 3 || inTwoSec > 5)
                 throw new Exception($"Expected 3-5 beats in 2s window at 120 BPM, got {inTwoSec}");
+        }
+
+        private static void TestMediaFoundationDecoder()
+        {
+            string tempWav = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "mb_lyricssyncer_test_120bpm.wav");
+            try
+            {
+                // Generate a 10-second 44.1kHz mono 16-bit WAV with a 120 BPM kick pulse (every 500ms)
+                int sampleRate = 44100;
+                int seconds = 10;
+                int totalSamples = sampleRate * seconds;
+                using (var fs = System.IO.File.Create(tempWav))
+                using (var bw = new System.IO.BinaryWriter(fs))
+                {
+                    int dataBytes = totalSamples * 2;
+                    bw.Write(System.Text.Encoding.ASCII.GetBytes("RIFF"));
+                    bw.Write(36 + dataBytes);
+                    bw.Write(System.Text.Encoding.ASCII.GetBytes("WAVE"));
+                    bw.Write(System.Text.Encoding.ASCII.GetBytes("fmt "));
+                    bw.Write(16);
+                    bw.Write((short)1); // PCM
+                    bw.Write((short)1); // mono
+                    bw.Write(sampleRate);
+                    bw.Write(sampleRate * 2);
+                    bw.Write((short)2);
+                    bw.Write((short)16);
+                    bw.Write(System.Text.Encoding.ASCII.GetBytes("data"));
+                    bw.Write(dataBytes);
+
+                    for (int i = 0; i < totalSamples; i++)
+                    {
+                        double t = (double)i / sampleRate;
+                        double beatPhase = t % 0.5; // 120 BPM
+                        double amp = beatPhase < 0.05 ? Math.Exp(-beatPhase * 40.0) : 0.02;
+                        double val = amp * Math.Sin(2.0 * Math.PI * 80.0 * t);
+                        short s = (short)Math.Max(short.MinValue, Math.Min(short.MaxValue, val * 28000));
+                        bw.Write(s);
+                    }
+                }
+
+                int progressCallbacks = 0;
+                int lastPct = -1;
+                float[] env = MediaFoundationAudioReader.ExtractEnvelope(
+                    tempWav,
+                    seconds * 1000,
+                    pct => { progressCallbacks++; lastPct = pct; },
+                    System.Threading.CancellationToken.None);
+
+                if (env == null || env.Length < 400)
+                    throw new Exception($"Expected ~500 envelope bins, got {env?.Length ?? 0}");
+                if (progressCallbacks < 2 || lastPct != 100)
+                    throw new Exception($"Expected progress updates reaching 100%, got {progressCallbacks} callbacks, last={lastPct}%");
+
+                var res = BeatDetector.DetectFromSoundGraph(env, seconds * 1000);
+                if (!res.HasBeats)
+                    throw new Exception("Expected beats from decoded WAV");
+                if (Math.Abs(res.EstimatedBpm - 120.0) > 6.0)
+                    throw new Exception($"Expected ~120 BPM from decoded WAV, got {res.EstimatedBpm}");
+            }
+            finally
+            {
+                if (System.IO.File.Exists(tempWav))
+                    System.IO.File.Delete(tempWav);
+            }
         }
 
         private static void TestUndoRedo()

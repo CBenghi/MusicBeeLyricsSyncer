@@ -17,6 +17,7 @@
     <Compile Include="LrcDocument.cs" />
     <Compile Include="GoogleLyricsConverter.cs" />
     <Compile Include="BeatDetector.cs" />
+    <Compile Include="MediaFoundationAudioReader.cs" />
     <Compile Include="LyricsSyncerPanel.cs" />
     <Compile Include="Plugin.cs" />
   </ItemGroup>

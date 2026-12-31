@@ -1,0 +1,362 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+namespace MusicBeePlugin
+{
+    /// <summary>
+    /// Decodes local audio files (MP3, M4A/AAC, FLAC, WAV, WMA, etc.) into a bass-weighted
+    /// amplitude envelope using Windows Media Foundation (zero external dependencies),
+    /// reporting progress from 0 to 100%.
+    /// </summary>
+    public static class MediaFoundationAudioReader
+    {
+        private const uint MF_VERSION = 0x00020070; // Windows 7+
+        private const uint MFSTARTUP_NOSOCKET = 0x1;
+        private const int MF_SOURCE_READER_ALL_STREAMS = unchecked((int)0xFFFFFFFE);
+        private const int MF_SOURCE_READER_FIRST_AUDIO_STREAM = unchecked((int)0xFFFFFFFD);
+        private const int MF_SOURCE_READERF_ENDOFSTREAM = 0x00000002;
+
+        private static readonly Guid MF_MT_MAJOR_TYPE = new Guid("48eba18e-f8c9-4687-bf11-0a74c9f96a8f");
+        private static readonly Guid MF_MT_SUBTYPE = new Guid("f7e34c9a-42e8-4714-b74b-cb29d72c35e5");
+        private static readonly Guid MF_MT_AUDIO_NUM_CHANNELS = new Guid("37e48bf5-645e-4c5b-89de-ada9e29b696a");
+        private static readonly Guid MF_MT_AUDIO_SAMPLES_PER_SECOND = new Guid("5faeeae7-0290-4c31-9e8a-c534f68d9dba");
+        private static readonly Guid MFMediaType_Audio = new Guid("73647561-0000-0010-8000-00aa00389b71");
+        private static readonly Guid MFAudioFormat_Float = new Guid("00000003-0000-0010-8000-00aa00389b71");
+
+        [DllImport("mfplat.dll", ExactSpelling = true)]
+        private static extern int MFStartup(uint version, uint dwFlags);
+
+        [DllImport("mfplat.dll", ExactSpelling = true)]
+        private static extern int MFShutdown();
+
+        [DllImport("mfplat.dll", ExactSpelling = true)]
+        private static extern int MFCreateMediaType(out IMFMediaType ppMFType);
+
+        [DllImport("mfreadwrite.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+        private static extern int MFCreateSourceReaderFromURL(string pwszURL, IntPtr pAttributes, out IMFSourceReader ppSourceReader);
+
+        /// <summary>
+        /// Decodes the audio file and returns a ~20ms-binned low-frequency-weighted amplitude envelope.
+        /// Returns null if the file cannot be decoded or is cancelled.
+        /// </summary>
+        public static float[] ExtractEnvelope(
+            string filePath,
+            int expectedDurationMs,
+            Action<int> reportProgressPercent,
+            CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrWhiteSpace(filePath))
+                return null;
+
+            bool mfStarted = false;
+            IMFSourceReader reader = null;
+            IMFMediaType partialType = null;
+            IMFMediaType actualType = null;
+
+            try
+            {
+                int hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+                if (hr < 0) return null;
+                mfStarted = true;
+
+                hr = MFCreateSourceReaderFromURL(filePath, IntPtr.Zero, out reader);
+                if (hr < 0 || reader == null) return null;
+
+                // Select only the first audio stream
+                reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, false);
+                hr = reader.SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM, true);
+                if (hr < 0) return null;
+
+                // Request uncompressed 32-bit IEEE float PCM
+                hr = MFCreateMediaType(out partialType);
+                if (hr < 0 || partialType == null) return null;
+
+                partialType.SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+                partialType.SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Float);
+
+                hr = reader.SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, IntPtr.Zero, partialType);
+                if (hr < 0) return null;
+
+                hr = reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, out actualType);
+                if (hr < 0 || actualType == null) return null;
+
+                actualType.GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, out uint channels);
+                actualType.GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, out uint sampleRate);
+                if (channels == 0) channels = 2;
+                if (sampleRate == 0) sampleRate = 44100;
+
+                // 20 ms hop (~50 Hz envelope)
+                int framesPerBin = Math.Max(1, (int)Math.Round(sampleRate * 0.020));
+                var envelope = new List<float>(expectedDurationMs > 0 ? (expectedDurationMs / 20) + 64 : 8192);
+
+                // Simple 1-pole low-pass filter (~220 Hz) to emphasize kick/bass rhythm while keeping full-band blend
+                double rc = 1.0 / (2.0 * Math.PI * 220.0);
+                double dt = 1.0 / sampleRate;
+                double alpha = dt / (rc + dt);
+                double lpState = 0.0;
+
+                double binEnergy = 0.0;
+                int framesInBin = 0;
+                int lastReportedPct = -1;
+                double duration100ns = expectedDurationMs > 0 ? expectedDurationMs * 10000.0 : 0.0;
+                byte[] managedBytes = null;
+
+                while (!cancellationToken.IsCancellationRequested)
+                {
+                    hr = reader.ReadSample(
+                        MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+                        0,
+                        out _,
+                        out int streamFlags,
+                        out long timestamp100ns,
+                        out IMFSample sample);
+
+                    if (hr < 0) break;
+
+                    if (sample != null)
+                    {
+                        IMFMediaBuffer buffer = null;
+                        try
+                        {
+                            hr = sample.ConvertToContiguousBuffer(out buffer);
+                            if (hr >= 0 && buffer != null)
+                            {
+                                hr = buffer.Lock(out IntPtr dataPtr, out _, out int currentLength);
+                                if (hr >= 0 && currentLength > 0)
+                                {
+                                    try
+                                    {
+                                        if (managedBytes == null || managedBytes.Length < currentLength)
+                                            managedBytes = new byte[Math.Max(currentLength, 16384)];
+
+                                        Marshal.Copy(dataPtr, managedBytes, 0, currentLength);
+
+                                        int totalFloats = currentLength / 4;
+                                        int ch = (int)channels;
+                                        int frames = totalFloats / ch;
+
+                                        for (int f = 0; f < frames; f++)
+                                        {
+                                            double mono = 0.0;
+                                            int baseByte = f * ch * 4;
+                                            for (int c = 0; c < ch; c++)
+                                            {
+                                                mono += BitConverter.ToSingle(managedBytes, baseByte + c * 4);
+                                            }
+                                            mono /= ch;
+
+                                            lpState += alpha * (mono - lpState);
+                                            // Blend 75% low-pass (kick/bass) + 25% full-band (snare/acoustic transients)
+                                            double weighted = 0.75 * lpState + 0.25 * mono;
+                                            binEnergy += weighted * weighted;
+                                            framesInBin++;
+
+                                            if (framesInBin >= framesPerBin)
+                                            {
+                                                envelope.Add((float)Math.Sqrt(binEnergy / framesInBin));
+                                                binEnergy = 0.0;
+                                                framesInBin = 0;
+                                            }
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        buffer.Unlock();
+                                    }
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            if (buffer != null) Marshal.ReleaseComObject(buffer);
+                            Marshal.ReleaseComObject(sample);
+                        }
+
+                        if (duration100ns > 0 && reportProgressPercent != null)
+                        {
+                            int pct = Math.Max(0, Math.Min(99, (int)Math.Round((timestamp100ns / duration100ns) * 100.0)));
+                            if (pct >= lastReportedPct + 4 || lastReportedPct < 0)
+                            {
+                                lastReportedPct = pct;
+                                reportProgressPercent(pct);
+                            }
+                        }
+                    }
+
+                    if ((streamFlags & MF_SOURCE_READERF_ENDOFSTREAM) != 0)
+                        break;
+                }
+
+                if (cancellationToken.IsCancellationRequested)
+                    return null;
+
+                if (framesInBin > 0)
+                {
+                    envelope.Add((float)Math.Sqrt(binEnergy / framesInBin));
+                }
+
+                reportProgressPercent?.Invoke(100);
+                return envelope.Count >= 64 ? envelope.ToArray() : null;
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                if (actualType != null) Marshal.ReleaseComObject(actualType);
+                if (partialType != null) Marshal.ReleaseComObject(partialType);
+                if (reader != null) Marshal.ReleaseComObject(reader);
+                if (mfStarted)
+                {
+                    try { MFShutdown(); } catch { }
+                }
+            }
+        }
+
+        [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("2cd2d921-c447-44a7-a13c-4adabfc247e3")]
+        private interface IMFAttributes
+        {
+            [PreserveSig] int GetItem([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, IntPtr pValue);
+            [PreserveSig] int GetItemType([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out int pType);
+            [PreserveSig] int CompareItem([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, IntPtr value, [MarshalAs(UnmanagedType.Bool)] out bool pbResult);
+            [PreserveSig] int Compare(IMFAttributes pTheirs, int matchType, [MarshalAs(UnmanagedType.Bool)] out bool pbResult);
+            [PreserveSig] int GetUINT32([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out uint punValue);
+            [PreserveSig] int GetUINT64([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out ulong punValue);
+            [PreserveSig] int GetDouble([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out double pfValue);
+            [PreserveSig] int GetGUID([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out Guid pguidValue);
+            [PreserveSig] int GetStringLength([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out uint pcchLength);
+            [PreserveSig] int GetString([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, IntPtr pwszValue, uint cchBufSize, out uint pcchLength);
+            [PreserveSig] int GetAllocatedString([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out IntPtr ppwszValue, out uint pcchLength);
+            [PreserveSig] int GetBlobSize([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out uint pcbBlobSize);
+            [PreserveSig] int GetBlob([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, IntPtr pBuf, uint cbBufSize, out uint pcbBlobSize);
+            [PreserveSig] int GetAllocatedBlob([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out IntPtr ppBuf, out uint pcbSize);
+            [PreserveSig] int GetUnknown([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, [In, MarshalAs(UnmanagedType.LPStruct)] Guid riid, out IntPtr ppv);
+            [PreserveSig] int SetItem([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, IntPtr value);
+            [PreserveSig] int DeleteItem([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey);
+            [PreserveSig] int DeleteAllItems();
+            [PreserveSig] int SetUINT32([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, uint unValue);
+            [PreserveSig] int SetUINT64([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, ulong unValue);
+            [PreserveSig] int SetDouble([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, double fValue);
+            [PreserveSig] int SetGUID([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, [In, MarshalAs(UnmanagedType.LPStruct)] Guid guidValue);
+            [PreserveSig] int SetString([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, [In, MarshalAs(UnmanagedType.LPWStr)] string wszValue);
+            [PreserveSig] int SetBlob([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, IntPtr pBuf, uint cbBufSize);
+            [PreserveSig] int SetUnknown([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, [MarshalAs(UnmanagedType.IUnknown)] object pUnknown);
+            [PreserveSig] int LockStore();
+            [PreserveSig] int UnlockStore();
+            [PreserveSig] int GetCount(out uint pcItems);
+            [PreserveSig] int GetItemByIndex(uint unIndex, out Guid pguidKey, IntPtr pValue);
+            [PreserveSig] int CopyAllItems(IMFAttributes pDest);
+        }
+
+        [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("44ae0fa8-ea31-4109-8d2e-4cae4997c555")]
+        private interface IMFMediaType : IMFAttributes
+        {
+            // Inherited IMFAttributes slots must be redeclared in COM interop inheritance
+            [PreserveSig] new int GetItem([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, IntPtr pValue);
+            [PreserveSig] new int GetItemType([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out int pType);
+            [PreserveSig] new int CompareItem([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, IntPtr value, [MarshalAs(UnmanagedType.Bool)] out bool pbResult);
+            [PreserveSig] new int Compare(IMFAttributes pTheirs, int matchType, [MarshalAs(UnmanagedType.Bool)] out bool pbResult);
+            [PreserveSig] new int GetUINT32([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out uint punValue);
+            [PreserveSig] new int GetUINT64([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out ulong punValue);
+            [PreserveSig] new int GetDouble([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out double pfValue);
+            [PreserveSig] new int GetGUID([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out Guid pguidValue);
+            [PreserveSig] new int GetStringLength([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out uint pcchLength);
+            [PreserveSig] new int GetString([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, IntPtr pwszValue, uint cchBufSize, out uint pcchLength);
+            [PreserveSig] new int GetAllocatedString([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out IntPtr ppwszValue, out uint pcchLength);
+            [PreserveSig] new int GetBlobSize([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out uint pcbBlobSize);
+            [PreserveSig] new int GetBlob([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, IntPtr pBuf, uint cbBufSize, out uint pcbBlobSize);
+            [PreserveSig] new int GetAllocatedBlob([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out IntPtr ppBuf, out uint pcbSize);
+            [PreserveSig] new int GetUnknown([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, [In, MarshalAs(UnmanagedType.LPStruct)] Guid riid, out IntPtr ppv);
+            [PreserveSig] new int SetItem([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, IntPtr value);
+            [PreserveSig] new int DeleteItem([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey);
+            [PreserveSig] new int DeleteAllItems();
+            [PreserveSig] new int SetUINT32([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, uint unValue);
+            [PreserveSig] new int SetUINT64([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, ulong unValue);
+            [PreserveSig] new int SetDouble([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, double fValue);
+            [PreserveSig] new int SetGUID([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, [In, MarshalAs(UnmanagedType.LPStruct)] Guid guidValue);
+            [PreserveSig] new int SetString([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, [In, MarshalAs(UnmanagedType.LPWStr)] string wszValue);
+            [PreserveSig] new int SetBlob([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, IntPtr pBuf, uint cbBufSize);
+            [PreserveSig] new int SetUnknown([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, [MarshalAs(UnmanagedType.IUnknown)] object pUnknown);
+            [PreserveSig] new int LockStore();
+            [PreserveSig] new int UnlockStore();
+            [PreserveSig] new int GetCount(out uint pcItems);
+            [PreserveSig] new int GetItemByIndex(uint unIndex, out Guid pguidKey, IntPtr pValue);
+            [PreserveSig] new int CopyAllItems(IMFAttributes pDest);
+
+            [PreserveSig] int GetMajorType(out Guid pguidMajorType);
+        }
+
+        [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("c40a00f2-b93a-4d80-ae8c-5a1c634f58e4")]
+        private interface IMFSample : IMFAttributes
+        {
+            [PreserveSig] new int GetItem([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, IntPtr pValue);
+            [PreserveSig] new int GetItemType([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out int pType);
+            [PreserveSig] new int CompareItem([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, IntPtr value, [MarshalAs(UnmanagedType.Bool)] out bool pbResult);
+            [PreserveSig] new int Compare(IMFAttributes pTheirs, int matchType, [MarshalAs(UnmanagedType.Bool)] out bool pbResult);
+            [PreserveSig] new int GetUINT32([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out uint punValue);
+            [PreserveSig] new int GetUINT64([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out ulong punValue);
+            [PreserveSig] new int GetDouble([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out double pfValue);
+            [PreserveSig] new int GetGUID([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out Guid pguidValue);
+            [PreserveSig] new int GetStringLength([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out uint pcchLength);
+            [PreserveSig] new int GetString([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, IntPtr pwszValue, uint cchBufSize, out uint pcchLength);
+            [PreserveSig] new int GetAllocatedString([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out IntPtr ppwszValue, out uint pcchLength);
+            [PreserveSig] new int GetBlobSize([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out uint pcbBlobSize);
+            [PreserveSig] new int GetBlob([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, IntPtr pBuf, uint cbBufSize, out uint pcbBlobSize);
+            [PreserveSig] new int GetAllocatedBlob([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, out IntPtr ppBuf, out uint pcbSize);
+            [PreserveSig] new int GetUnknown([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, [In, MarshalAs(UnmanagedType.LPStruct)] Guid riid, out IntPtr ppv);
+            [PreserveSig] new int SetItem([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, IntPtr value);
+            [PreserveSig] new int DeleteItem([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey);
+            [PreserveSig] new int DeleteAllItems();
+            [PreserveSig] new int SetUINT32([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, uint unValue);
+            [PreserveSig] new int SetUINT64([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, ulong unValue);
+            [PreserveSig] new int SetDouble([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, double fValue);
+            [PreserveSig] new int SetGUID([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, [In, MarshalAs(UnmanagedType.LPStruct)] Guid guidValue);
+            [PreserveSig] new int SetString([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, [In, MarshalAs(UnmanagedType.LPWStr)] string wszValue);
+            [PreserveSig] new int SetBlob([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, IntPtr pBuf, uint cbBufSize);
+            [PreserveSig] new int SetUnknown([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidKey, [MarshalAs(UnmanagedType.IUnknown)] object pUnknown);
+            [PreserveSig] new int LockStore();
+            [PreserveSig] new int UnlockStore();
+            [PreserveSig] new int GetCount(out uint pcItems);
+            [PreserveSig] new int GetItemByIndex(uint unIndex, out Guid pguidKey, IntPtr pValue);
+            [PreserveSig] new int CopyAllItems(IMFAttributes pDest);
+
+            [PreserveSig] int GetSampleFlags(out uint pdwSampleFlags);
+            [PreserveSig] int SetSampleFlags(uint dwSampleFlags);
+            [PreserveSig] int GetSampleTime(out long phnsSampleTime);
+            [PreserveSig] int SetSampleTime(long hnsSampleTime);
+            [PreserveSig] int GetSampleDuration(out long phnsSampleDuration);
+            [PreserveSig] int SetSampleDuration(long hnsSampleDuration);
+            [PreserveSig] int GetBufferCount(out uint pdwBufferCount);
+            [PreserveSig] int GetBufferByIndex(uint dwIndex, out IMFMediaBuffer ppBuffer);
+            [PreserveSig] int ConvertToContiguousBuffer(out IMFMediaBuffer ppBuffer);
+        }
+
+        [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("045fa593-8799-42b8-bc8d-8968c6453507")]
+        private interface IMFMediaBuffer
+        {
+            [PreserveSig] int Lock(out IntPtr ppbBuffer, out int pcbMaxLength, out int pcbCurrentLength);
+            [PreserveSig] int Unlock();
+            [PreserveSig] int GetCurrentLength(out int pcbCurrentLength);
+            [PreserveSig] int SetCurrentLength(int cbCurrentLength);
+            [PreserveSig] int GetMaxLength(out int pcbMaxLength);
+        }
+
+        [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("70ae66f2-c809-4e4f-8915-bdcb406b7993")]
+        private interface IMFSourceReader
+        {
+            [PreserveSig] int GetStreamSelection(int dwStreamIndex, [MarshalAs(UnmanagedType.Bool)] out bool pfSelected);
+            [PreserveSig] int SetStreamSelection(int dwStreamIndex, [MarshalAs(UnmanagedType.Bool)] bool fSelected);
+            [PreserveSig] int GetNativeMediaType(int dwStreamIndex, int dwMediaTypeIndex, out IMFMediaType ppMediaType);
+            [PreserveSig] int GetCurrentMediaType(int dwStreamIndex, out IMFMediaType ppMediaType);
+            [PreserveSig] int SetCurrentMediaType(int dwStreamIndex, IntPtr pdwReserved, IMFMediaType pMediaType);
+            [PreserveSig] int SetCurrentPosition([In, MarshalAs(UnmanagedType.LPStruct)] Guid guidTimeFormat, IntPtr varPosition);
+            [PreserveSig] int ReadSample(int dwStreamIndex, int dwControlFlags, out int pdwActualStreamIndex, out int pdwStreamFlags, out long pllTimestamp, out IMFSample ppSample);
+            [PreserveSig] int Flush(int dwStreamIndex);
+            [PreserveSig] int GetServiceForStream(int dwStreamIndex, [In, MarshalAs(UnmanagedType.LPStruct)] Guid guidService, [In, MarshalAs(UnmanagedType.LPStruct)] Guid riid, out IntPtr ppvObject);
+            [PreserveSig] int GetPresentationAttribute(int dwStreamIndex, [In, MarshalAs(UnmanagedType.LPStruct)] Guid guidAttribute, IntPtr pvarAttribute);
+        }
+    }
+}
