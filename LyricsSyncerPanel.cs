@@ -1322,24 +1322,40 @@ namespace MusicBeePlugin
                 using (var pillBrush = new SolidBrush(pillColor))
                 using (var underPen = new Pen(underlineColor, 1.5f))
                 {
-                    for (int wIdx = 0; wIdx < spans.Count; wIdx++)
+                    int wIdx = 0;
+                    while (wIdx < spans.Count)
                     {
-                        if (!line.AutoMatchedWordIndices.Contains(wIdx)) continue;
+                        if (!line.AutoMatchedWordIndices.Contains(wIdx))
+                        {
+                            wIdx++;
+                            continue;
+                        }
+
+                        // Merge contiguous matched words into a single span (including intervening spaces/punctuation)
+                        int runEnd = wIdx;
+                        while (runEnd + 1 < spans.Count && line.AutoMatchedWordIndices.Contains(runEnd + 1))
+                        {
+                            runEnd++;
+                        }
 
                         int charStart = spans[wIdx].Item1;
-                        int charLen = spans[wIdx].Item2;
+                        int charEnd = spans[runEnd].Item1 + spans[runEnd].Item2;
+                        int charLen = charEnd - charStart;
+
                         int xOffset = charStart > 0
                             ? TextRenderer.MeasureText(e.Graphics, line.Text.Substring(0, charStart), font, Size.Empty, measureFlags).Width
                             : 0;
-                        int wordWidth = TextRenderer.MeasureText(e.Graphics, line.Text.Substring(charStart, charLen), font, Size.Empty, measureFlags).Width;
+                        int runWidth = TextRenderer.MeasureText(e.Graphics, line.Text.Substring(charStart, charLen), font, Size.Empty, measureFlags).Width;
 
                         int left = padLeft + xOffset;
-                        int right = Math.Min(e.CellBounds.Right - 4, left + wordWidth);
+                        int right = Math.Min(e.CellBounds.Right - 4, left + runWidth);
                         if (right > left + 1)
                         {
                             e.Graphics.FillRectangle(pillBrush, left - 1, topY, (right - left) + 2, textHeight);
                             e.Graphics.DrawLine(underPen, left, topY + textHeight, right, topY + textHeight);
                         }
+
+                        wIdx = runEnd + 1;
                     }
                 }
             }
