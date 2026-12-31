@@ -1300,6 +1300,50 @@ namespace MusicBeePlugin
                 }
             }
 
+            // Highlight individual words matched by Whisper AI in Edit mode
+            if (e.ColumnIndex == ColTextIdx && _isEditMode && line.IsAutoTimed &&
+                line.AutoMatchedWordIndices != null && line.AutoMatchedWordIndices.Count > 0 &&
+                !string.IsNullOrEmpty(line.Text))
+            {
+                var spans = WordToLineAligner.GetWordSpans(line.Text);
+                var font = e.CellStyle.Font ?? _editGridFont;
+                const TextFormatFlags measureFlags = TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+                int padLeft = e.CellBounds.Left + 3;
+                int textHeight = TextRenderer.MeasureText(e.Graphics, "Ay", font, Size.Empty, measureFlags).Height;
+                int topY = e.CellBounds.Top + Math.Max(1, (e.CellBounds.Height - textHeight) / 2);
+
+                Color pillColor = isSelected
+                    ? Color.FromArgb(75, Color.White)
+                    : Color.FromArgb(48, _autoTimedColor);
+                Color underlineColor = isSelected
+                    ? Color.FromArgb(190, Color.White)
+                    : Color.FromArgb(175, _autoTimedColor);
+
+                using (var pillBrush = new SolidBrush(pillColor))
+                using (var underPen = new Pen(underlineColor, 1.5f))
+                {
+                    for (int wIdx = 0; wIdx < spans.Count; wIdx++)
+                    {
+                        if (!line.AutoMatchedWordIndices.Contains(wIdx)) continue;
+
+                        int charStart = spans[wIdx].Item1;
+                        int charLen = spans[wIdx].Item2;
+                        int xOffset = charStart > 0
+                            ? TextRenderer.MeasureText(e.Graphics, line.Text.Substring(0, charStart), font, Size.Empty, measureFlags).Width
+                            : 0;
+                        int wordWidth = TextRenderer.MeasureText(e.Graphics, line.Text.Substring(charStart, charLen), font, Size.Empty, measureFlags).Width;
+
+                        int left = padLeft + xOffset;
+                        int right = Math.Min(e.CellBounds.Right - 4, left + wordWidth);
+                        if (right > left + 1)
+                        {
+                            e.Graphics.FillRectangle(pillBrush, left - 1, topY, (right - left) + 2, textHeight);
+                            e.Graphics.DrawLine(underPen, left, topY + textHeight, right, topY + textHeight);
+                        }
+                    }
+                }
+            }
+
             if (e.ColumnIndex == ColTimeIdx && line.IsAutoTimed)
             {
                 e.Paint(e.ClipBounds, DataGridViewPaintParts.Border);

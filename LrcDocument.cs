@@ -14,19 +14,27 @@ namespace MusicBeePlugin
         public bool IsAutoTimed { get; set; }
         public float AutoConfidence { get; set; }
         public string AutoNote { get; set; }
+        public HashSet<int> AutoMatchedWordIndices { get; set; }
 
-        public LrcLine(int? timestampMs, string text, bool isAutoTimed = false, float autoConfidence = 0f, string autoNote = null)
+        public LrcLine(
+            int? timestampMs,
+            string text,
+            bool isAutoTimed = false,
+            float autoConfidence = 0f,
+            string autoNote = null,
+            HashSet<int> autoMatchedWordIndices = null)
         {
             TimestampMs = timestampMs;
             Text = text ?? string.Empty;
             IsAutoTimed = isAutoTimed;
             AutoConfidence = autoConfidence;
             AutoNote = autoNote;
+            AutoMatchedWordIndices = autoMatchedWordIndices != null ? new HashSet<int>(autoMatchedWordIndices) : null;
         }
 
         public LrcLine Clone()
         {
-            return new LrcLine(TimestampMs, Text, IsAutoTimed, AutoConfidence, AutoNote);
+            return new LrcLine(TimestampMs, Text, IsAutoTimed, AutoConfidence, AutoNote, AutoMatchedWordIndices);
         }
 
         public void ConfirmTiming()
@@ -34,6 +42,7 @@ namespace MusicBeePlugin
             IsAutoTimed = false;
             AutoConfidence = 0f;
             AutoNote = null;
+            AutoMatchedWordIndices = null;
         }
 
         public string FormattedTimestamp => TimestampMs.HasValue

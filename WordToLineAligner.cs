@@ -45,6 +45,7 @@ namespace MusicBeePlugin
             public int StartMs;
             public float Confidence;
             public string Note;
+            public HashSet<int> MatchedWordIndices;
         }
 
         public static int Align(LrcDocument doc, IList<TimedWord> recognizedWords, int durationMs)
@@ -262,11 +263,16 @@ namespace MusicBeePlugin
 
                     int totalWords = lineWordCounts.TryGetValue(kv.Key, out int wc) && wc > 0 ? wc : matches.Count;
                     float conf = Math.Max(0.35f, Math.Min(1.0f, (float)matches.Count / totalWords));
+                    var matchedIdxSet = new HashSet<int>();
                     var snippet = new StringBuilder();
-                    for (int k = 0; k < matches.Count && k < 5; k++)
+                    for (int k = 0; k < matches.Count; k++)
                     {
-                        if (k > 0) snippet.Append(' ');
-                        snippet.Append(matches[k].Item4);
+                        matchedIdxSet.Add(matches[k].Item1);
+                        if (k < 5)
+                        {
+                            if (k > 0) snippet.Append(' ');
+                            snippet.Append(matches[k].Item4);
+                        }
                     }
                     if (matches.Count > 5) snippet.Append("...");
 
@@ -274,7 +280,8 @@ namespace MusicBeePlugin
                     {
                         StartMs = chosenStart,
                         Confidence = conf,
-                        Note = $"AI matched {matches.Count}/{totalWords} word(s): \"{snippet}\""
+                        Note = $"AI matched {matches.Count}/{totalWords} word(s): \"{snippet}\"",
+                        MatchedWordIndices = matchedIdxSet
                     };
                 }
             }
@@ -292,6 +299,7 @@ namespace MusicBeePlugin
                     doc.Lines[i].IsAutoTimed = true;
                     doc.Lines[i].AutoConfidence = info.Confidence;
                     doc.Lines[i].AutoNote = info.Note;
+                    doc.Lines[i].AutoMatchedWordIndices = info.MatchedWordIndices;
                     prevMs = ts;
                     result.MatchedLines++;
                 }
@@ -342,28 +350,56 @@ namespace MusicBeePlugin
             }
         }
 
+        /// <summary>
+        /// Returns character spans (startIndex, length) for each word token in a lyric line,
+        /// matching the exact tokenization used by alignment so the UI can highlight matched words.
+        /// </summary>
+        public static List<Tuple<int, int>> GetWordSpans(string line)
+        {
+            var spans = new List<Tuple<int, int>>();
+            if (string.IsNullOrWhiteSpace(line)) return spans;
+
+            int start = -1;
+            int lastLetterOrDigit = -1;
+            for (int i = 0; i < line.Length; i++)
+            {
+                char c = line[i];
+                if (char.IsLetterOrDigit(c))
+                {
+                    if (start < 0) start = i;
+                    lastLetterOrDigit = i;
+                }
+                else if (c == '\'' || c == '’')
+                {
+                    // Keep apostrophes inside words
+                }
+                else
+                {
+                    if (start >= 0 && lastLetterOrDigit >= start)
+                    {
+                        spans.Add(Tuple.Create(start, lastLetterOrDigit - start + 1));
+                    }
+                    start = -1;
+                    lastLetterOrDigit = -1;
+                }
+            }
+            if (start >= 0 && lastLetterOrDigit >= start)
+            {
+                spans.Add(Tuple.Create(start, lastLetterOrDigit - start + 1));
+            }
+            return spans;
+        }
+
         private static List<string> TokenizeLine(string line)
         {
             var words = new List<string>();
-            if (string.IsNullOrWhiteSpace(line)) return words;
-
-            var sb = new StringBuilder();
-            foreach (char c in line)
+            var spans = GetWordSpans(line);
+            foreach (var sp in spans)
             {
-                if (char.IsLetterOrDigit(c))
-                {
-                    sb.Append(char.ToLowerInvariant(c));
-                }
-                else if (c != '\'' && c != '’')
-                {
-                    if (sb.Length > 0)
-                    {
-                        words.Add(sb.ToString());
-                        sb.Clear();
-                    }
-                }
+                string raw = line.Substring(sp.Item1, sp.Item2);
+                string norm = NormalizeWord(raw);
+                if (!string.IsNullOrEmpty(norm)) words.Add(norm);
             }
-            if (sb.Length > 0) words.Add(sb.ToString());
             return words;
         }
 

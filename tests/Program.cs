@@ -366,6 +366,8 @@ namespace LrcSyncTests
             AssertEqual(15500, doc.Lines[1].TimestampMs, "Line 1 matched");
             AssertEqual(19000, doc.Lines[2].TimestampMs, "Line 2 matched");
             AssertEqual(true, doc.Lines[0].IsAutoTimed, "Marked auto-timed");
+            if (doc.Lines[0].AutoMatchedWordIndices == null || !doc.Lines[0].AutoMatchedWordIndices.Contains(3))
+                throw new Exception("Expected matched word index 3 ('prayer') to be tracked on line 0");
         }
 
         private static void TestUndoRedo()
