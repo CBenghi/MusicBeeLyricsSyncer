@@ -106,7 +106,7 @@ Evaluated against real synced MP3s across two disjoint sets (10-track developmen
 | **2 anchors (1st + last line)** | 5.82 s / 13.46 s | **5.80 s / 13.30 s** | 7.08 s / 17.74 s |
 | **Section anchors (every 8th line)** | 1.08 s / 3.41 s | **1.05 s / 3.40 s** | 1.03 s / 3.90 s |
 
-*(We also tested a 3-band amplitude self-similarity "Chorus Mirror" heuristic, which fired rarely and degraded 2-anchor accuracy on held-out tracks because amplitude envelopes alone lack harmonic/chroma specificity; it is disabled by default.)*
+*(We also tested a 3-band amplitude self-similarity "Chorus Mirror" heuristic and a Vocal-to-Bass contrast ratio; both regressed on the 13-track held-out set despite looking good on the dev set, so both were rejected and removed to avoid overfitting.)*
 
 ### Known Limitations
 - **Waveforms cannot recognize words**: Center-panned instrumental solos (e.g., guitar/synth/sax solos occupying 300–3,400 Hz) look similar to singing in an amplitude envelope. As a result, 0-anchor auto-sync is a rough first pass rather than a finished sync.

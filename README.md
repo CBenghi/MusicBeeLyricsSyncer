@@ -4,19 +4,20 @@ A dockable **Lyrics Syncer** plugin for [MusicBee](https://getmusicbee.com/) bui
 
 ## Features
 
-- **Timeline scrubbing & nudging**: `-5s`, `-1s` (`Alt+Left`), `-250ms` (`Ctrl+Alt+Left`), `Play/Pause`, `+250ms` (`Ctrl+Alt+Right`), `+1s` (`Alt+Right`), `+5s`, and **Jump -0.5s** lead-in.
+- **Display / Edit mode toggle**: Automatically switches to clean **Display** mode when a track has timed lyrics and **Edit** mode when untimed; toggle anytime from the top bar.
+- **Timeline scrubbing & nudging**: Compact icon controls for `-5s`, `-1s` (`Alt+Left`), `-250ms` (`Ctrl+Alt+Left`), `Play/Pause`, `+250ms` (`Ctrl+Alt+Right`), `+1s` (`Alt+Right`), `+5s`, **Jump -0.5s** lead-in, and double-click any line to jump/start playback.
 - **Loop selection**: Select one or more lines and toggle **Loop selection** to loop playback across the selected block.
-- **Live progress indicators**: Timed lines display a sweeping progress bar on the active line and visual status indicators for passed vs. upcoming lines.
-- **Tap-to-sync**: Enable **Tap Mode (Space)** (or press `Ctrl+Enter`) to stamp the current timestamp with a configurable reaction-time offset (default `-150 ms`) and advance to the next line.
-- **Distribute intermediate lyrics**:
-  - **Distribute (Length)** — interpolates intermediate timestamps between two anchored lines proportionally by text length.
-  - **Distribute (Even)** — spaces intermediate lines evenly.
-  - **Fill All Gaps** — automatically interpolates all untimed gaps between timed anchors across the song.
-- **Batch shifting & editing**: Shift selected lines or all lines by `±50ms` / `±250ms`, inline-edit timestamps and text, paste lyrics from clipboard, and **Undo/Redo** (`Ctrl+Z` / `Ctrl+Y`).
-- **Unsaved-edit protection**: Preserves unsaved lyric edits in memory if the track ends or advances before you save.
-- **Save & Export**: Save directly to the track's embedded `Lyrics` tag (`Ctrl+S`) or export a sidecar `.lrc` file.
+- **Live progress & duration indicators**: Sweeping progress bar on the active line, intro countdown bar along the top edge of the first timed line, context-aware scrolling (15–20% above/below), and right-aligned line duration in milliseconds in Edit mode.
+- **Tap-to-sync (default ON)**: Press `Space` (or `Ctrl+Enter`) to stamp the current timestamp with a configurable reaction-time offset (default `-150 ms`) and auto-advance.
+- **Inline multi-row shifting**: Compact `«` (`-250ms`), `‹` (`-50ms`), `›` (`+50ms`), `»` (`+250ms`) buttons on every line that act on all selected lines when multiple rows are selected.
+- **Distribute & Waveform Auto-Sync**:
+  - **⇿ Len / Even / Gaps** — interpolate intermediate timestamps proportionally by length, evenly, or across all untimed gaps.
+  - **⚡ Auto / ✕ Auto** — local Windows Media Foundation waveform auto-sync (using center-dominant vocal isolation, 3–8 Hz syllable modulation, and ZCR/sibilance cues). Auto-timed lines appear in italic amber and recalculate around manually confirmed anchors on repeated **⚡ Auto** runs; **Save** prompts whether to keep or clear unconfirmed auto-timings.
+- **Optional Beat Detection (`Beats`, off by default)**: Renders subtle vertical beat bars behind timed lyrics with live analysis progress.
+- **Lyrics retrieval & smart paste**: **Fetch ▾** menu (MusicBee downloaded lyrics, LRCLIB synced/plain search, Google search in browser) and **Paste** with automatic Google HTML lyrics-to-plain-text conversion.
+- **Unsaved-edit protection**: Preserves unsaved edits in memory if a song ends or advances before you click **Save** (`Ctrl+S`) or **`.lrc`**.
 
-## Build & Test
+## Build, Test & Deploy
 
 Requires the .NET SDK with `.NET Framework 4.8` targeting pack on Windows:
 
@@ -25,7 +26,7 @@ dotnet build mb_LyricsSyncer.csproj -c Release
 dotnet run --project tests\LrcSyncTests.csproj -c Release
 ```
 
-The compiled plugin DLL is output to `bin\Release\net48\mb_LyricsSyncer.dll`.
+Or run `.\deploy.ps1` (with MusicBee closed) to build, run all unit tests, and copy `bin\Release\net48\mb_LyricsSyncer.dll` directly into your MusicBee `Plugins` folder.
 
 ## Installation
 
