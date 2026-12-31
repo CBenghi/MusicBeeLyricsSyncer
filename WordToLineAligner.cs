@@ -232,6 +232,9 @@ namespace MusicBeePlugin
                     else cj--;
                 }
 
+                // Estimate the song's natural singing pace (ms/word) from consecutive matched words in the same line
+                int songWordMs = EstimateSongWordDurationMs(lineMatches);
+
                 // Estimate each matched line's start timestamp & confidence note
                 foreach (var kv in lineMatches)
                 {
@@ -242,7 +245,7 @@ namespace MusicBeePlugin
                     matches.Sort((a, b) => a.Item1.CompareTo(b.Item1));
 
                     int totalWords = lineWordCounts.TryGetValue(kv.Key, out int wc) && wc > 0 ? wc : matches.Count;
-                    int chosenStart = EstimateLineStartFromMatches(matches, totalWords, minMs);
+                    int chosenStart = EstimateLineStartFromMatches(matches, totalWords, minMs, songWordMs);
 
                     float conf = Math.Max(0.35f, Math.Min(1.0f, (float)matches.Count / totalWords));
                     var matchedIdxSet = new HashSet<int>();
@@ -410,16 +413,43 @@ namespace MusicBeePlugin
         }
 
         /// <summary>
+        /// Estimates the song's natural singing pace (ms per word) from pairs of consecutive matched words
+        /// within the same line, clamped to [280, 720] ms/word (defaults to 360 ms/word if too few pairs).
+        /// </summary>
+        private static int EstimateSongWordDurationMs(Dictionary<int, List<Tuple<int, TimedWord, int>>> lineMatches)
+        {
+            var perWordRates = new List<int>();
+            foreach (var kv in lineMatches)
+            {
+                var list = kv.Value;
+                if (list.Count < 2) continue;
+                list.Sort((a, b) => a.Item1.CompareTo(b.Item1));
+                for (int k = 1; k < list.Count; k++)
+                {
+                    int wordDelta = list[k].Item1 - list[k - 1].Item1;
+                    if (wordDelta <= 0 || wordDelta > 4) continue;
+                    int dt = list[k].Item2.StartMs - list[k - 1].Item2.StartMs;
+                    int rate = dt / wordDelta;
+                    if (rate >= 160 && rate <= 1200)
+                        perWordRates.Add(rate);
+                }
+            }
+            if (perWordRates.Count < 5) return 360;
+            perWordRates.Sort();
+            int med = perWordRates[perWordRates.Count / 2];
+            return Math.Max(280, Math.Min(720, med));
+        }
+
+        /// <summary>
         /// Estimates the true start of a matched lyric line while compensating for whisper.cpp's
         /// tendency to stretch preceding silence/instrumental intros across the opening words of a segment.
         /// </summary>
         private static int EstimateLineStartFromMatches(
             List<Tuple<int, TimedWord, int>> matches,
             int totalWordsInLine,
-            int minMs)
+            int minMs,
+            int avgWordMs)
         {
-            const int avgWordMs = 340;
-
             // Partition matched words into tight (normal vocal duration) vs pause-stretched words
             var tightImplied = new List<int>();
             var allImplied = new List<int>(matches.Count);
@@ -431,6 +461,11 @@ namespace MusicBeePlugin
                 TimedWord w = mItem.Item2;
                 int dur = w.EndMs - w.StartMs;
                 int maxTightDur = Math.Min(950, 260 + w.Word.Length * 85);
+
+                // Ignore stray 1-2 letter function words (e.g. "I", "a") that sit >1.5s before the next matched word
+                bool isStrayShortOpener = k == 0 && matches.Count >= 3 && mItem.Item3 <= 2 &&
+                    (matches[1].Item2.StartMs - w.EndMs) > 1500;
+                if (isStrayShortOpener) continue;
 
                 // A word that starts immediately after the previous matched word has no leading silence
                 // (any long duration is a held vocal note, not pause-stretching).
@@ -459,11 +494,12 @@ namespace MusicBeePlugin
                 tightImplied.Sort();
                 int tightMedian = tightImplied[tightImplied.Count / 2];
 
-                // If word 0 itself is tight and consistent with the rest of the line, trust its exact StartMs
+                // If word 0 itself is a substantive (>=3-letter) tight match consistent with the rest of the line, trust its exact StartMs
                 var firstMatch = matches[0];
                 int firstDur = firstMatch.Item2.EndMs - firstMatch.Item2.StartMs;
                 int firstMaxTight = Math.Min(950, 260 + firstMatch.Item2.Word.Length * 85);
-                if (firstMatch.Item1 == 0 && firstDur <= firstMaxTight && Math.Abs(firstRawStart - tightMedian) <= 1200)
+                bool substantiveWord0 = firstMatch.Item3 >= 3 || (matches.Count >= 2 && matches[1].Item1 == 1 && (matches[1].Item2.StartMs - firstMatch.Item2.EndMs) < 400);
+                if (firstMatch.Item1 == 0 && substantiveWord0 && firstDur <= firstMaxTight && Math.Abs(firstRawStart - tightMedian) <= 1200)
                 {
                     return Math.Max(minMs, firstRawStart);
                 }
