@@ -46,11 +46,15 @@ namespace MusicBeePlugin
         private List<int> _pendingMultiShiftSelection;
         private int _deselectDisplayRowIndex = -1;
 
-        // Beat detection & waveform analysis cache
+        // Beat detection, waveform analysis & Whisper word cache
         private AudioAnalysisData _audioAnalysis;
         private string _audioAnalysisFileUrl;
         private BeatTrackResult _beats = BeatTrackResult.Empty;
         private string _beatsFileUrl;
+        private List<TimedWord> _cachedWhisperWords;
+        private string _cachedWhisperFileUrl;
+        private string _cachedWhisperModel;
+        private bool _cachedWhisperIsFullSong;
         private CancellationTokenSource _beatCts;
         private Process _activeWorkerProcess;
 
@@ -883,6 +887,10 @@ namespace MusicBeePlugin
                 _audioAnalysisFileUrl = null;
                 _beats = BeatTrackResult.Empty;
                 _beatsFileUrl = null;
+                _cachedWhisperWords = null;
+                _cachedWhisperFileUrl = null;
+                _cachedWhisperModel = null;
+                _cachedWhisperIsFullSong = false;
                 _chkLoopSelection.Checked = false;
                 UpdateTrackLabel();
                 SetEditMode(!_doc.HasTimedLyrics);
@@ -2376,11 +2384,39 @@ namespace MusicBeePlugin
             CancelBeatDetection();
             int dur = IsEditingNowPlayingTrack() ? _mbApi.NowPlaying_GetDuration() : _currentDurMs;
 
-            // Build a short lyric prompt so Whisper locks onto the song's language & vocabulary even over loud rock instrumentation.
+            // Instant re-alignment if we already cached the full-song Whisper transcription for this track & model!
+            if (_cachedWhisperWords != null &&
+                _cachedWhisperWords.Count > 0 &&
+                _cachedWhisperIsFullSong &&
+                string.Equals(_cachedWhisperFileUrl, targetUrl, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(_cachedWhisperModel, modelName, StringComparison.OrdinalIgnoreCase))
+            {
+                ApplyWhisperWords(_cachedWhisperWords, dur, clearExisting, fromCache: true);
+                return;
+            }
+
+            // Compute untimed audio ranges if confirmed anchors exist, so Whisper skips already-confirmed regions.
+            string rangesArg = null;
+            bool isFullSongRun = true;
+            if (!clearExisting && dur > 2000)
+            {
+                rangesArg = BuildUntimedRangesArg(dur, out long untimedMs);
+                if (!string.IsNullOrEmpty(rangesArg) && untimedMs < (long)(dur * 0.85))
+                {
+                    isFullSongRun = false;
+                }
+                else
+                {
+                    rangesArg = null;
+                }
+            }
+
+            // Build a short lyric prompt from untimed lines so Whisper locks onto language & vocabulary.
             var promptSb = new StringBuilder();
             foreach (var l in _doc.Lines)
             {
-                if (!string.IsNullOrWhiteSpace(l.Text))
+                bool isUntimed = clearExisting || !l.TimestampMs.HasValue || l.IsAutoTimed;
+                if (isUntimed && !string.IsNullOrWhiteSpace(l.Text))
                 {
                     if (promptSb.Length > 0) promptSb.Append(' ');
                     promptSb.Append(l.Text.Trim());
@@ -2393,7 +2429,9 @@ namespace MusicBeePlugin
             var ct = _beatCts.Token;
             _beatProgressBar.Value = 0;
             _beatProgressBar.Visible = true;
-            SetStatus($"Starting Whisper ({modelName}) AI sync...");
+            SetStatus(isFullSongRun
+                ? $"Starting Whisper ({modelName}) AI sync..."
+                : $"Starting Whisper ({modelName}) on untimed gaps only...");
 
             Task.Run(() =>
             {
@@ -2406,6 +2444,10 @@ namespace MusicBeePlugin
                 try
                 {
                     string args = $"\"{targetUrl}\" --model {modelName}";
+                    if (!string.IsNullOrWhiteSpace(rangesArg))
+                    {
+                        args += $" --ranges \"{rangesArg}\"";
+                    }
                     if (!string.IsNullOrWhiteSpace(promptHint))
                     {
                         promptFile = Path.Combine(Path.GetTempPath(), $"mb_ls_prompt_{Guid.NewGuid():N}.txt");
@@ -2541,36 +2583,104 @@ namespace MusicBeePlugin
 
                         if (words.Count == 0)
                         {
-                            SetStatus("Whisper did not recognize any sung words in this track.");
+                            SetStatus("Whisper did not recognize any sung words in the untimed region(s).");
                             return;
                         }
 
-                        _history.PushSnapshot(_doc);
-                        if (clearExisting)
+                        if (isFullSongRun)
                         {
-                            for (int i = 0; i < _doc.Lines.Count; i++)
-                            {
-                                _doc.Lines[i].TimestampMs = null;
-                                _doc.Lines[i].IsAutoTimed = false;
-                            }
+                            _cachedWhisperWords = words;
+                            _cachedWhisperFileUrl = targetUrl;
+                            _cachedWhisperModel = modelName;
+                            _cachedWhisperIsFullSong = true;
                         }
 
-                        int effectiveDur = dur > 2000 ? dur : words[words.Count - 1].EndMs + 3000;
-                        int synced = WordToLineAligner.Align(_doc, words, effectiveDur);
-                        if (synced == 0)
-                        {
-                            _doc = _history.Undo(_doc);
-                            SetStatus("Whisper AI sync did not update any lines.");
-                            return;
-                        }
-
-                        MarkDirty();
-                        RefreshGrid(0);
-                        SetStatus($"Whisper AI synced {synced} line(s) from {words.Count} recognized words. Press Ctrl+Z to undo.");
+                        ApplyWhisperWords(words, dur, clearExisting, fromCache: false);
                     }));
                 }
                 catch { }
             }, ct);
+        }
+
+        private void ApplyWhisperWords(List<TimedWord> words, int dur, bool clearExisting, bool fromCache)
+        {
+            _history.PushSnapshot(_doc);
+            if (clearExisting)
+            {
+                for (int i = 0; i < _doc.Lines.Count; i++)
+                {
+                    _doc.Lines[i].TimestampMs = null;
+                    _doc.Lines[i].IsAutoTimed = false;
+                }
+            }
+
+            int effectiveDur = dur > 2000 ? dur : words[words.Count - 1].EndMs + 3000;
+            int synced = WordToLineAligner.Align(_doc, words, effectiveDur);
+            if (synced == 0)
+            {
+                _doc = _history.Undo(_doc);
+                SetStatus("Whisper AI sync did not update any lines.");
+                return;
+            }
+
+            MarkDirty();
+            RefreshGrid(0);
+            string cacheTag = fromCache ? " (instant from cache)" : "";
+            SetStatus($"Whisper AI synced {synced} line(s) from {words.Count} words{cacheTag}. Ctrl+Z to undo.");
+        }
+
+        private string BuildUntimedRangesArg(int durMs, out long totalUntimedMs)
+        {
+            totalUntimedMs = 0;
+            var anchors = new List<int>();
+            for (int i = 0; i < _doc.Lines.Count; i++)
+            {
+                if (_doc.Lines[i].TimestampMs.HasValue && !_doc.Lines[i].IsAutoTimed)
+                    anchors.Add(i);
+            }
+
+            if (anchors.Count == 0) return null;
+
+            var parts = new List<string>();
+            int first = anchors[0];
+            if (first > 0)
+            {
+                int endMs = _doc.Lines[first].TimestampMs.Value;
+                if (endMs > 500)
+                {
+                    parts.Add($"0-{endMs}");
+                    totalUntimedMs += endMs;
+                }
+            }
+
+            for (int a = 0; a < anchors.Count - 1; a++)
+            {
+                int sIdx = anchors[a];
+                int eIdx = anchors[a + 1];
+                if (eIdx - sIdx >= 2)
+                {
+                    int sMs = _doc.Lines[sIdx].TimestampMs.Value;
+                    int eMs = _doc.Lines[eIdx].TimestampMs.Value;
+                    if (eMs > sMs + 300)
+                    {
+                        parts.Add($"{sMs}-{eMs}");
+                        totalUntimedMs += (eMs - sMs);
+                    }
+                }
+            }
+
+            int last = anchors[anchors.Count - 1];
+            if (last < _doc.Lines.Count - 1)
+            {
+                int sMs = _doc.Lines[last].TimestampMs.Value;
+                if (durMs > sMs + 500)
+                {
+                    parts.Add($"{sMs}-{durMs}");
+                    totalUntimedMs += (durMs - sMs);
+                }
+            }
+
+            return parts.Count > 0 ? string.Join(",", parts) : null;
         }
 
         private void StartWaveformAutoSync()

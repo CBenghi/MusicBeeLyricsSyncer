@@ -19,7 +19,7 @@ namespace LyricsSyncer.WhisperWorker
 
             if (args.Length < 1 || !File.Exists(args[0]))
             {
-                Console.WriteLine("ERROR Usage: LyricsSyncer.WhisperWorker <audioFilePath> [--model base|small|tiny] [--lang auto]");
+                Console.WriteLine("ERROR Usage: LyricsSyncer.WhisperWorker <audioFilePath> [--model base|small|tiny] [--lang auto] [--prompt-file path] [--ranges start-end,...]");
                 return 1;
             }
 
@@ -27,6 +27,7 @@ namespace LyricsSyncer.WhisperWorker
             string modelName = "base";
             string language = "auto";
             string promptText = null;
+            string rangesArg = null;
 
             for (int i = 1; i < args.Length - 1; i++)
             {
@@ -35,6 +36,10 @@ namespace LyricsSyncer.WhisperWorker
                 else if (args[i] == "--prompt-file" && File.Exists(args[i + 1]))
                 {
                     promptText = File.ReadAllText(args[i + 1], Encoding.UTF8);
+                }
+                else if (args[i] == "--ranges")
+                {
+                    rangesArg = args[i + 1];
                 }
             }
 
@@ -55,45 +60,81 @@ namespace LyricsSyncer.WhisperWorker
                     return 1;
                 }
 
+                int totalDurationMs = (int)Math.Round(pcm.Length / 16.0);
+                var slices = ParseAndMergeRanges(rangesArg, totalDurationMs);
+
                 Console.WriteLine("PROGRESS 15 Loading Whisper model...");
                 int threads = Math.Max(1, Math.Min(8, Environment.ProcessorCount));
 
                 using var factory = WhisperFactory.FromPath(modelPath);
-                var builder = factory.CreateBuilder()
-                    .WithThreads(threads)
-                    .WithTokenTimestamps()
-                    .WithNoSpeechThreshold(0.95f)
-                    .WithLogProbThreshold(-2.0f)
-                    .WithProgressHandler(pct =>
-                    {
-                        int overall = 15 + (int)Math.Round(pct * 0.85);
-                        Console.WriteLine($"PROGRESS {Math.Min(99, overall)} AI aligning vocals... {pct}%");
-                    });
 
-                if (!string.IsNullOrWhiteSpace(promptText))
-                {
-                    // Provide the first ~220 chars of lyrics as initial prompt so Whisper locks onto the song's language & vocabulary.
-                    string cleanPrompt = promptText.Replace('\r', ' ').Replace('\n', ' ').Trim();
-                    if (cleanPrompt.Length > 220) cleanPrompt = cleanPrompt.Substring(0, 220);
-                    builder.WithPrompt(cleanPrompt);
-                }
-
-                if (language == "auto")
-                    builder.WithLanguageDetection();
-                else
-                    builder.WithLanguage(language);
-
-                using var processor = builder.Build();
-
+                long totalSliceMs = slices.Sum(s => (long)(s.Item2 - s.Item1));
+                if (totalSliceMs <= 0) totalSliceMs = totalDurationMs;
+                long completedMs = 0;
                 int wordCount = 0;
-                await foreach (var segment in processor.ProcessAsync(pcm))
+
+                foreach (var slice in slices)
                 {
-                    var words = ExtractTimedWordsFromSegment(segment);
-                    foreach (var w in words)
+                    int sliceStartMs = slice.Item1;
+                    int sliceEndMs = slice.Item2;
+                    int sliceDurMs = sliceEndMs - sliceStartMs;
+                    if (sliceDurMs < 200) continue;
+
+                    int startSample = Math.Max(0, Math.Min(pcm.Length - 1, sliceStartMs * 16));
+                    int endSample = Math.Max(startSample + 1, Math.Min(pcm.Length, sliceEndMs * 16));
+                    int sliceLen = endSample - startSample;
+
+                    float[] slicePcm;
+                    if (startSample == 0 && sliceLen == pcm.Length)
                     {
-                        Console.WriteLine($"WORD {w.Item1}\t{w.Item2}\t{w.Item3}");
-                        wordCount++;
+                        slicePcm = pcm;
                     }
+                    else
+                    {
+                        slicePcm = new float[sliceLen];
+                        Array.Copy(pcm, startSample, slicePcm, 0, sliceLen);
+                    }
+
+                    long capturedCompleted = completedMs;
+                    var builder = factory.CreateBuilder()
+                        .WithThreads(threads)
+                        .WithTokenTimestamps()
+                        .WithMaxSegmentLength(1)
+                        .SplitOnWord()
+                        .WithNoSpeechThreshold(0.95f)
+                        .WithLogProbThreshold(-2.0f)
+                        .WithProgressHandler(pct =>
+                        {
+                            double doneFraction = (capturedCompleted + sliceDurMs * (pct / 100.0)) / totalSliceMs;
+                            int overall = 15 + (int)Math.Round(doneFraction * 84.0);
+                            Console.WriteLine($"PROGRESS {Math.Min(99, overall)} AI aligning vocals... {(int)Math.Round(doneFraction * 100.0)}%");
+                        });
+
+                    if (!string.IsNullOrWhiteSpace(promptText))
+                    {
+                        string cleanPrompt = promptText.Replace('\r', ' ').Replace('\n', ' ').Trim();
+                        if (cleanPrompt.Length > 220) cleanPrompt = cleanPrompt.Substring(0, 220);
+                        builder.WithPrompt(cleanPrompt);
+                    }
+
+                    if (language == "auto")
+                        builder.WithLanguageDetection();
+                    else
+                        builder.WithLanguage(language);
+
+                    using var processor = builder.Build();
+
+                    await foreach (var segment in processor.ProcessAsync(slicePcm))
+                    {
+                        var words = ExtractTimedWordsFromSegment(segment, sliceStartMs);
+                        foreach (var w in words)
+                        {
+                            Console.WriteLine($"WORD {w.Item1}\t{w.Item2}\t{w.Item3}");
+                            wordCount++;
+                        }
+                    }
+
+                    completedMs += sliceDurMs;
                 }
 
                 Console.WriteLine("PROGRESS 100 Done");
@@ -107,9 +148,47 @@ namespace LyricsSyncer.WhisperWorker
             }
         }
 
+        private static List<Tuple<int, int>> ParseAndMergeRanges(string rangesArg, int totalDurationMs)
+        {
+            if (string.IsNullOrWhiteSpace(rangesArg))
+                return new List<Tuple<int, int>> { Tuple.Create(0, totalDurationMs) };
+
+            var raw = new List<Tuple<int, int>>();
+            foreach (var part in rangesArg.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                var bounds = part.Split('-');
+                if (bounds.Length == 2 &&
+                    int.TryParse(bounds[0], out int s) &&
+                    int.TryParse(bounds[1], out int e))
+                {
+                    s = Math.Max(0, s - 1000); // 1s pad for context
+                    e = Math.Min(totalDurationMs, e + 1000);
+                    if (e > s + 200) raw.Add(Tuple.Create(s, e));
+                }
+            }
+
+            if (raw.Count == 0)
+                return new List<Tuple<int, int>> { Tuple.Create(0, totalDurationMs) };
+
+            raw.Sort((a, b) => a.Item1.CompareTo(b.Item1));
+            var merged = new List<Tuple<int, int>> { raw[0] };
+            for (int i = 1; i < raw.Count; i++)
+            {
+                var prev = merged[merged.Count - 1];
+                if (raw[i].Item1 <= prev.Item2 + 3000) // merge gaps <= 3s
+                {
+                    merged[merged.Count - 1] = Tuple.Create(prev.Item1, Math.Max(prev.Item2, raw[i].Item2));
+                }
+                else
+                {
+                    merged.Add(raw[i]);
+                }
+            }
+            return merged;
+        }
+
         private static async Task<string> EnsureModelAsync(string modelName)
         {
-            // Prefer the real (non-MSIX-virtualized) LocalAppData path when available so Store apps reuse cached models.
             string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             string realLocalAppData = !string.IsNullOrEmpty(userProfile)
                 ? Path.Combine(userProfile, "AppData", "Local")
@@ -175,22 +254,26 @@ namespace LyricsSyncer.WhisperWorker
             return modelPath;
         }
 
-        private static List<Tuple<int, int, string>> ExtractTimedWordsFromSegment(SegmentData segment)
+        private static List<Tuple<int, int, string>> ExtractTimedWordsFromSegment(SegmentData segment, int offsetMs)
         {
             var result = new List<Tuple<int, int, string>>();
             if (segment == null || string.IsNullOrWhiteSpace(segment.Text))
                 return result;
 
-            int segStart = Math.Max(0, (int)Math.Round(segment.Start.TotalMilliseconds));
-            int segEnd = Math.Max(segStart + 50, (int)Math.Round(segment.End.TotalMilliseconds));
+            int segStart = offsetMs + Math.Max(0, (int)Math.Round(segment.Start.TotalMilliseconds));
+            int segEnd = offsetMs + Math.Max((int)Math.Round(segment.Start.TotalMilliseconds) + 40, (int)Math.Round(segment.End.TotalMilliseconds));
 
-            // Split segment text into words and distribute across [segStart, segEnd] proportionally by length
             var rawWords = segment.Text
                 .Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
                 .Where(w => !w.StartsWith("[") && !w.StartsWith("("))
                 .ToList();
 
             if (rawWords.Count == 0) return result;
+            if (rawWords.Count == 1)
+            {
+                result.Add(Tuple.Create(segStart, segEnd, rawWords[0]));
+                return result;
+            }
 
             int totalChars = rawWords.Sum(w => Math.Max(1, w.Length));
             int span = segEnd - segStart;

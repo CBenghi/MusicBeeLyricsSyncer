@@ -156,10 +156,11 @@ namespace MusicBeePlugin
                 for (int i = 1; i <= m; i++)
                 {
                     string lw = lyricTokens[i - 1].NormWord;
+                    float lenWeight = lw.Length <= 2 ? 0.55f : (lw.Length == 3 ? 0.80f : 1.15f);
                     for (int j = 1; j <= n; j++)
                     {
                         float sim = WordSimilarity(lw, rec[j - 1].Word);
-                        float subScore = sim >= 0.55f ? (3.0f * sim - 0.4f) : -1.2f;
+                        float subScore = sim >= 0.55f ? ((3.2f * sim - 0.3f) * lenWeight) : -1.2f;
 
                         float diag = dp[i - 1, j - 1] + subScore;
                         float up = dp[i - 1, j] + gapPenalty;
@@ -184,23 +185,24 @@ namespace MusicBeePlugin
                 }
 
                 // Backtrack to collect confident word matches per line
-                var lineMatches = new Dictionary<int, List<Tuple<int, int>>>(); // lineIdx -> list of (wordIdxInLine, startMs)
+                var lineMatches = new Dictionary<int, List<Tuple<int, int, int>>>(); // lineIdx -> (wordIdxInLine, startMs, wordLen)
                 int ci = m, cj = n;
                 while (ci > 0 && cj > 0)
                 {
                     byte dir = trace[ci, cj];
                     if (dir == 1)
                     {
-                        float sim = WordSimilarity(lyricTokens[ci - 1].NormWord, rec[cj - 1].Word);
-                        if (sim >= 0.60f)
+                        string lw = lyricTokens[ci - 1].NormWord;
+                        float sim = WordSimilarity(lw, rec[cj - 1].Word);
+                        if (sim >= 0.62f)
                         {
                             int li = lyricTokens[ci - 1].LineIndex;
                             if (!lineMatches.TryGetValue(li, out var list))
                             {
-                                list = new List<Tuple<int, int>>();
+                                list = new List<Tuple<int, int, int>>();
                                 lineMatches[li] = list;
                             }
-                            list.Add(Tuple.Create(lyricTokens[ci - 1].WordIndexInLine, rec[cj - 1].StartMs));
+                            list.Add(Tuple.Create(lyricTokens[ci - 1].WordIndexInLine, rec[cj - 1].StartMs, lw.Length));
                         }
                         ci--;
                         cj--;
@@ -209,17 +211,39 @@ namespace MusicBeePlugin
                     else cj--;
                 }
 
-                // Estimate each matched line's start timestamp from its earliest matched word
+                // Estimate each matched line's start timestamp robustly (filtering single-stopword outliers)
                 foreach (var kv in lineMatches)
                 {
                     var matches = kv.Value;
-                    matches.Sort((a, b) => a.Item1.CompareTo(b.Item1));
-                    int firstWordIdx = matches[0].Item1;
-                    int firstWordMs = matches[0].Item2;
+                    // Ignore lines that only matched a single 1-2 char stopword (high false-positive rate)
+                    if (matches.Count == 1 && matches[0].Item3 <= 2)
+                        continue;
 
-                    // If the first matched word isn't word 0 of the line, step back ~260ms per earlier word
-                    int estimatedStart = Math.Max(minMs, firstWordMs - firstWordIdx * 260);
-                    matchedLineMs[kv.Key] = estimatedStart;
+                    matches.Sort((a, b) => a.Item1.CompareTo(b.Item1));
+
+                    // Compute each matched word's implied line start time
+                    var impliedStarts = new List<int>(matches.Count);
+                    foreach (var mItem in matches)
+                    {
+                        impliedStarts.Add(Math.Max(minMs, mItem.Item2 - mItem.Item1 * 270));
+                    }
+
+                    var sortedStarts = new List<int>(impliedStarts);
+                    sortedStarts.Sort();
+                    int medianStart = sortedStarts[sortedStarts.Count / 2];
+
+                    // Pick the earliest matched word whose implied start agrees with the line median (within +/-2.5s)
+                    int chosenStart = medianStart;
+                    for (int k = 0; k < matches.Count; k++)
+                    {
+                        if (Math.Abs(impliedStarts[k] - medianStart) <= 2500)
+                        {
+                            chosenStart = impliedStarts[k];
+                            break;
+                        }
+                    }
+
+                    matchedLineMs[kv.Key] = chosenStart;
                 }
             }
 
