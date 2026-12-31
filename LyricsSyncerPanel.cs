@@ -2047,6 +2047,13 @@ namespace MusicBeePlugin
             try
             {
                 string lrc = _doc.Serialize();
+                if (_doc.HasTimedLyrics)
+                {
+                    // Clear any stale unsynched lyrics first so MusicBee stores a clean [synched] tag instead of [synched/unsynched].
+                    _mbApi.Library_SetFileTag(_currentFileUrl, Plugin.MetaDataType.Lyrics, string.Empty);
+                    _mbApi.Library_CommitTagsToFile(_currentFileUrl);
+                }
+
                 bool ok = _mbApi.Library_SetFileTag(_currentFileUrl, Plugin.MetaDataType.Lyrics, lrc);
                 if (ok)
                 {
