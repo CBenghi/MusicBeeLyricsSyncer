@@ -1878,11 +1878,57 @@ namespace MusicBeePlugin
             }
         }
 
+        private bool ResolveAutoTimingsBeforeSave(string actionLabel)
+        {
+            int autoCount = 0;
+            for (int i = 0; i < _doc.Lines.Count; i++)
+            {
+                if (_doc.Lines[i].IsAutoTimed) autoCount++;
+            }
+
+            if (autoCount == 0) return true;
+
+            var choice = MessageBox.Show(
+                this,
+                $"There are {autoCount} unconfirmed auto-timed line(s).\n\n" +
+                $"• Yes: Keep them and {actionLabel} all timestamps\n" +
+                $"• No: Clear auto-timings and {actionLabel} only confirmed timestamps\n" +
+                $"• Cancel: Abort",
+                "Unconfirmed Auto-Timings",
+                MessageBoxButtons.YesNoCancel,
+                MessageBoxIcon.Question);
+
+            if (choice == DialogResult.Cancel)
+                return false;
+
+            if (choice == DialogResult.No)
+            {
+                _history.PushSnapshot(_doc);
+                for (int i = 0; i < _doc.Lines.Count; i++)
+                {
+                    if (_doc.Lines[i].IsAutoTimed)
+                    {
+                        _doc.Lines[i].TimestampMs = null;
+                        _doc.Lines[i].IsAutoTimed = false;
+                    }
+                }
+                RefreshGrid(GetPrimarySelectedRow());
+            }
+
+            return true;
+        }
+
         private void SaveToTrackTag()
         {
             if (string.IsNullOrEmpty(_currentFileUrl))
             {
                 SetStatus("No active track to save to.");
+                return;
+            }
+
+            if (!ResolveAutoTimingsBeforeSave("save"))
+            {
+                SetStatus("Save cancelled.");
                 return;
             }
 
@@ -1920,6 +1966,12 @@ namespace MusicBeePlugin
             if (string.IsNullOrEmpty(_currentFileUrl) || !File.Exists(_currentFileUrl))
             {
                 SetStatus("Current track is not a local file.");
+                return;
+            }
+
+            if (!ResolveAutoTimingsBeforeSave("export"))
+            {
+                SetStatus("Export cancelled.");
                 return;
             }
 
