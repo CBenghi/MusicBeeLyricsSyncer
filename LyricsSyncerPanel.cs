@@ -1581,6 +1581,21 @@ namespace MusicBeePlugin
                     int dur = sameTrack ? _mbApi.NowPlaying_GetDuration() : _currentDurMs;
                     ts = _doc.EstimateUntimedLineMs(row, dur);
                     isEstimated = true;
+
+                    _history.PushSnapshot(_doc);
+                    var line = _doc.Lines[row];
+                    line.TimestampMs = ts.Value;
+                    line.IsAutoTimed = true;
+                    line.AutoConfidence = 0f;
+                    line.AutoNote = "Temporary estimated time (double-click) — not confirmed";
+                    line.AutoMatchedWordIndices = null;
+                    MarkDirty();
+
+                    _updatingGrid = true;
+                    _grid.Rows[row].Cells[ColTimeIdx].Value = line.FormattedTimestamp;
+                    _grid.Rows[row].Cells[ColTimeIdx].ToolTipText = line.AutoNote;
+                    _updatingGrid = false;
+                    _grid.Invalidate();
                 }
                 else
                 {
