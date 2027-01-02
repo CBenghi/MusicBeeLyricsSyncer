@@ -315,44 +315,65 @@ namespace MusicBeePlugin
                 int rightIdx = spanEnd + 1;
                 while (rightIdx < doc.Lines.Count && !doc.Lines[rightIdx].TimestampMs.HasValue) rightIdx++;
 
-                int rightMs = (rightIdx < doc.Lines.Count && doc.Lines[rightIdx].TimestampMs.HasValue)
-                    ? doc.Lines[rightIdx].TimestampMs.Value
-                    : (maxMs > minMs ? maxMs : minMs + (effectiveEnd - spanStart + 1) * 3000);
-
-                int totalSlots = effectiveEnd - spanStart + 1;
-                int leftMs;
-                if (leftIdx >= 0 && doc.Lines[leftIdx].TimestampMs.HasValue)
+                var nonEmptyIndices = new List<int>();
+                for (int idx = spanStart; idx <= effectiveEnd; idx++)
                 {
-                    leftMs = doc.Lines[leftIdx].TimestampMs.Value + 1800;
-                }
-                else if (rightIdx < doc.Lines.Count && doc.Lines[rightIdx].TimestampMs.HasValue)
-                {
-                    // Leading unmatched lines before the first matched line: anchor backward rather than placing at 00:00.00
-                    leftMs = Math.Max(minMs, rightMs - totalSlots * 4500);
-                }
-                else
-                {
-                    leftMs = minMs;
+                    if (!string.IsNullOrWhiteSpace(doc.Lines[idx].Text))
+                        nonEmptyIndices.Add(idx);
                 }
 
-                if (rightMs <= leftMs) rightMs = leftMs + totalSlots * 500;
-
-                string spanDesc = (leftIdx >= 0 && rightIdx < doc.Lines.Count)
-                    ? $"Interpolated between lines {leftIdx + 1} and {rightIdx + 1} (no direct AI word match)"
-                    : "Interpolated (no direct AI word match)";
-
-                for (int k = 0; k < totalSlots; k++)
+                int count = nonEmptyIndices.Count;
+                if (count > 0)
                 {
-                    int idx = spanStart + k;
-                    if (string.IsNullOrWhiteSpace(doc.Lines[idx].Text)) continue;
+                    bool hasLeft = leftIdx >= 0 && doc.Lines[leftIdx].TimestampMs.HasValue;
+                    bool hasRight = rightIdx < doc.Lines.Count && doc.Lines[rightIdx].TimestampMs.HasValue;
 
-                    double frac = (double)k / Math.Max(1, totalSlots);
-                    int interpMs = leftMs + (int)Math.Round((rightMs - leftMs) * frac);
-                    doc.Lines[idx].TimestampMs = Math.Max(0, interpMs);
-                    doc.Lines[idx].IsAutoTimed = true;
-                    doc.Lines[idx].AutoConfidence = 0f;
-                    doc.Lines[idx].AutoNote = spanDesc;
-                    result.InterpolatedLines++;
+                    string spanDesc = (hasLeft && hasRight)
+                        ? $"Interpolated between lines {leftIdx + 1} and {rightIdx + 1} (no direct AI word match)"
+                        : "Interpolated (no direct AI word match)";
+
+                    int leftBound;
+                    int rightBound;
+                    bool useInteriorFractions;
+
+                    if (hasLeft && hasRight)
+                    {
+                        leftBound = doc.Lines[leftIdx].TimestampMs.Value;
+                        rightBound = Math.Max(leftBound, doc.Lines[rightIdx].TimestampMs.Value);
+                        useInteriorFractions = true;
+                    }
+                    else if (hasLeft)
+                    {
+                        leftBound = doc.Lines[leftIdx].TimestampMs.Value;
+                        rightBound = maxMs > leftBound ? maxMs : leftBound + (count + 1) * 3000;
+                        useInteriorFractions = true;
+                    }
+                    else if (hasRight)
+                    {
+                        rightBound = doc.Lines[rightIdx].TimestampMs.Value;
+                        leftBound = Math.Max(minMs, rightBound - count * 4500);
+                        useInteriorFractions = false;
+                    }
+                    else
+                    {
+                        leftBound = minMs;
+                        rightBound = maxMs > minMs ? maxMs : minMs + count * 3000;
+                        useInteriorFractions = false;
+                    }
+
+                    for (int k = 0; k < count; k++)
+                    {
+                        int idx = nonEmptyIndices[k];
+                        double frac = useInteriorFractions
+                            ? (double)(k + 1) / (count + 1)
+                            : (double)k / Math.Max(1, count);
+                        int interpMs = leftBound + (int)Math.Round((rightBound - leftBound) * frac);
+                        doc.Lines[idx].TimestampMs = Math.Max(0, interpMs);
+                        doc.Lines[idx].IsAutoTimed = true;
+                        doc.Lines[idx].AutoConfidence = 0f;
+                        doc.Lines[idx].AutoNote = spanDesc;
+                        result.InterpolatedLines++;
+                    }
                 }
 
                 spanStart = spanEnd + 1;

@@ -440,6 +440,21 @@ namespace LrcSyncTests
             WordToLineAligner.Align(introDoc, introWords, 60000);
             if (introDoc.Lines[0].TimestampMs < 19000 || introDoc.Lines[0].TimestampMs > 21000)
                 throw new Exception($"Expected intro-stretched line anchored near ~20000ms, got {introDoc.Lines[0].TimestampMs}");
+
+            // Verify interpolated line between closely spaced matched lines (< 1800ms apart) stays strictly monotonic
+            var tightGapDoc = LrcDocument.Parse("Just remember\nOnly love\nYou can live");
+            var tightGapWords = new[]
+            {
+                new TimedWord("just", 96540, 96800),
+                new TimedWord("remember", 96800, 97200),
+                new TimedWord("you", 97420, 97650),
+                new TimedWord("can", 97650, 97850),
+                new TimedWord("live", 97850, 98200)
+            };
+            WordToLineAligner.Align(tightGapDoc, tightGapWords, 120000);
+            if (tightGapDoc.Lines[1].TimestampMs < tightGapDoc.Lines[0].TimestampMs ||
+                tightGapDoc.Lines[1].TimestampMs > tightGapDoc.Lines[2].TimestampMs)
+                throw new Exception($"Expected interpolated line strictly between neighbors ({tightGapDoc.Lines[0].TimestampMs}..{tightGapDoc.Lines[2].TimestampMs}), got {tightGapDoc.Lines[1].TimestampMs}");
         }
 
         private static void TestUndoRedo()
